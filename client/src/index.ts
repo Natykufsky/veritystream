@@ -24,6 +24,7 @@ export class VerityStreamClient {
 
   // In-memory token stream buffers: streamID -> accumulated string
   private streamBuffers = new Map<string, string>();
+  private lastMessageId: string | null = null;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private isDestroyed = false;
@@ -73,6 +74,7 @@ export class VerityStreamClient {
       name: this.opts.userName || this.opts.userId
     });
     if (this.opts.token) query.set('token', this.opts.token);
+    if (this.lastMessageId) query.set('since_id', this.lastMessageId);
 
     const fullUrl = `${wsUrl}/ws?${query.toString()}`;
     this.notifyStatus(false, 'Connecting (WS)...');
@@ -118,6 +120,7 @@ export class VerityStreamClient {
       user: this.opts.userId
     });
     if (this.opts.token) query.set('token', this.opts.token);
+    if (this.lastMessageId) query.set('since_id', this.lastMessageId);
 
     const fullUrl = `${httpUrl}/sse?${query.toString()}`;
     this.notifyStatus(false, 'Connecting (SSE)...');
@@ -153,6 +156,10 @@ export class VerityStreamClient {
   }
 
   private handleIncoming(msg: Message): void {
+    if (msg.id) {
+      this.lastMessageId = msg.id;
+    }
+
     // 1. Dispatch to general message listeners
     this.messageListeners.forEach((fn) => fn(msg));
 
@@ -209,6 +216,13 @@ export class VerityStreamClient {
   }
 
   /**
+   * Send a typing indicator update.
+   */
+  public sendTyping(isTyping: boolean): boolean {
+    return this.publish('typing', { user_id: this.opts.userId, is_typing: isTyping });
+  }
+
+  /**
    * Broadcast a custom message.
    */
   public publish<T = unknown>(type: Message['type'], payload: T): boolean {
@@ -230,6 +244,21 @@ export class VerityStreamClient {
     return true;
   }
 
+  private getHttpBaseUrl(): string {
+    let httpUrl = this.opts.url;
+    if (httpUrl.startsWith('ws://')) httpUrl = httpUrl.replace('ws://', 'http://');
+    if (httpUrl.startsWith('wss://')) httpUrl = httpUrl.replace('wss://', 'https://');
+    return httpUrl;
+  }
+
+  private getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.opts.token) {
+      headers['Authorization'] = `Bearer ${this.opts.token}`;
+    }
+    return headers;
+  }
+
   /**
    * Upload a file in multi-part chunks with progress tracking.
    */
@@ -239,11 +268,8 @@ export class VerityStreamClient {
     onProgress?: (percent: number, currentChunk: number, totalChunks: number) => void,
     chunkSize = 256 * 1024 // 256 KB
   ): Promise<FileMetadata> {
-    let httpUrl = this.opts.url;
-    if (httpUrl.startsWith('ws://')) httpUrl = httpUrl.replace('ws://', 'http://');
-    if (httpUrl.startsWith('wss://')) httpUrl = httpUrl.replace('wss://', 'https://');
-
-    const totalChunks = Math.ceil(file.size / chunkSize);
+    const httpUrl = this.getHttpBaseUrl();
+    const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
     const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
 
     for (let i = 0; i < totalChunks; i++) {
@@ -251,9 +277,15 @@ export class VerityStreamClient {
       const end = Math.min(start + chunkSize, file.size);
       const chunk = file.slice(start, end);
 
-      const chunkUrl = `${httpUrl}${this.opts.fileEndpoint}/chunk?upload_id=${uploadId}&chunk_index=${i}`;
+      const query = new URLSearchParams({
+        upload_id: uploadId,
+        chunk_index: String(i),
+        room: this.opts.room
+      });
+      const chunkUrl = `${httpUrl}${this.opts.fileEndpoint}/chunk?${query.toString()}`;
       const res = await fetch(chunkUrl, {
         method: 'POST',
+        headers: this.getAuthHeaders(),
         body: chunk
       });
 
@@ -269,7 +301,7 @@ export class VerityStreamClient {
     const completeUrl = `${httpUrl}${this.opts.fileEndpoint}/complete`;
     const completeRes = await fetch(completeUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         upload_id: uploadId,
         room_id: this.opts.room,
@@ -285,6 +317,39 @@ export class VerityStreamClient {
     }
 
     return completeRes.json();
+  }
+
+  /**
+   * Delete a stored file by ID.
+   */
+  public async deleteFile(fileId: string): Promise<void> {
+    const httpUrl = this.getHttpBaseUrl();
+    const query = new URLSearchParams({
+      file_id: fileId,
+      room: this.opts.room
+    });
+    const res = await fetch(`${httpUrl}${this.opts.fileEndpoint}/delete?${query.toString()}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
+    });
+    if (!res.ok) {
+      throw new Error(`File delete failed with status ${res.status}`);
+    }
+  }
+
+  /**
+   * Return the download URL for a stored file by ID.
+   */
+  public getDownloadUrl(fileId: string): string {
+    const httpUrl = this.getHttpBaseUrl();
+    const query = new URLSearchParams({
+      file_id: fileId,
+      room: this.opts.room
+    });
+    if (this.opts.token) {
+      query.set('token', this.opts.token);
+    }
+    return `${httpUrl}${this.opts.fileEndpoint}/download?${query.toString()}`;
   }
 
   /**

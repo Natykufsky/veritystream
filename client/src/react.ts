@@ -9,8 +9,10 @@ export interface UseVerityStreamReturn {
   messages: Message[];
   activeTokens: Record<string, string>;
   sendText: (text: string) => boolean;
+  sendTyping: (isTyping: boolean) => boolean;
   publish: <T = unknown>(type: Message['type'], payload: T) => boolean;
   uploadFile: (file: File, onProgress?: (pct: number) => void) => Promise<FileMetadata>;
+  deleteFile: (fileId: string) => Promise<void>;
   clearMessages: () => void;
 }
 
@@ -57,6 +59,10 @@ export function useVerityStream(options: ClientOptions): UseVerityStreamReturn {
     return clientRef.current?.sendText(text) ?? false;
   }, []);
 
+  const sendTyping = useCallback((isTyping: boolean) => {
+    return clientRef.current?.sendTyping(isTyping) ?? false;
+  }, []);
+
   const publish = useCallback(<T = unknown>(type: Message['type'], payload: T) => {
     return clientRef.current?.publish(type, payload) ?? false;
   }, []);
@@ -66,6 +72,11 @@ export function useVerityStream(options: ClientOptions): UseVerityStreamReturn {
     return clientRef.current.uploadFile(file, file.name, (pct) => {
       onProgress?.(pct);
     });
+  }, []);
+
+  const deleteFile = useCallback((fileId: string) => {
+    if (!clientRef.current) throw new Error('Client not initialized');
+    return clientRef.current.deleteFile(fileId);
   }, []);
 
   const clearMessages = useCallback(() => {
@@ -80,8 +91,10 @@ export function useVerityStream(options: ClientOptions): UseVerityStreamReturn {
     messages,
     activeTokens,
     sendText,
+    sendTyping,
     publish,
     uploadFile,
+    deleteFile,
     clearMessages
   };
 }

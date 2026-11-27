@@ -500,7 +500,7 @@
       <div>
         <h1>VerityStream</h1>
       </div>
-      <span class="badge-v">v0.1.0</span>
+      <span class="badge-v">v0.3.0</span>
     </div>
 
     <div class="user-profile">
@@ -702,7 +702,14 @@
         const meta = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;
         const card = document.createElement('div');
         card.className = 'msg-card';
+        card.id = 'file-card-' + meta.id;
         const sizeFormatted = (meta.size / 1024).toFixed(1) + ' KB';
+        const ident = getIdentity();
+        const ipfsCid = meta.custom_meta && meta.custom_meta.ipfs_cid;
+        const ipfsGateway = meta.custom_meta && meta.custom_meta.ipfs_gateway_url;
+        const ipfsBadge = ipfsCid
+          ? `<div class="file-sub">IPFS CID: <a href="${escapeHtml(ipfsGateway || ('https://ipfs.io/ipfs/' + ipfsCid))}" target="_blank" style="color: var(--accent);">${escapeHtml(ipfsCid.slice(0, 16))}...</a></div>`
+          : '';
         card.innerHTML = `
           <div class="msg-header">
             <span class="msg-sender">${escapeHtml(msg.sender_id || 'Uploader')} shared a file</span>
@@ -713,8 +720,10 @@
             <div class="file-meta">
               <div class="file-name">${escapeHtml(meta.file_name)}</div>
               <div class="file-sub">${sizeFormatted} • SHA: ${(meta.sha256 || '').slice(0, 10)}...</div>
+              ${ipfsBadge}
             </div>
-            <a href="/api/files/download?file_id=${encodeURIComponent(meta.id)}" class="download-btn" target="_blank" download>Download</a>
+            <a href="/api/files/download?file_id=${encodeURIComponent(meta.id)}&room=${encodeURIComponent(currentRoom)}&user=${encodeURIComponent(ident.user)}" class="download-btn" target="_blank" download>Download</a>
+            <button class="download-btn" style="background: var(--surface); border: 1px solid var(--border); color: var(--error);" onclick="deleteSharedFile('${escapeHtml(meta.id)}')">Delete</button>
           </div>
         `;
         container.appendChild(card);
@@ -772,7 +781,8 @@
         progressBar.style.width = pct + '%';
         statusText.textContent = `Uploading chunk ${i + 1} of ${totalChunks} (${pct}%)...`;
 
-        const resp = await fetch(`/api/files/chunk?upload_id=${uploadID}&chunk_index=${i}`, {
+        const ident = getIdentity();
+        const resp = await fetch(`/api/files/chunk?upload_id=${uploadID}&chunk_index=${i}&room=${encodeURIComponent(currentRoom)}&user=${encodeURIComponent(ident.user)}`, {
           method: 'POST',
           body: chunkBlob
         });
@@ -787,7 +797,7 @@
       // Complete assembly
       statusText.textContent = 'Assembling chunks and validating SHA-256...';
       const ident = getIdentity();
-      const completeResp = await fetch('/api/files/complete', {
+      const completeResp = await fetch(`/api/files/complete?room=${encodeURIComponent(currentRoom)}&user=${encodeURIComponent(ident.user)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -808,6 +818,19 @@
         progressContainer.style.display = 'none';
       }
       e.target.value = '';
+    }
+
+    async function deleteSharedFile(fileID) {
+      const ident = getIdentity();
+      const resp = await fetch(`/api/files/delete?file_id=${encodeURIComponent(fileID)}&room=${encodeURIComponent(currentRoom)}&user=${encodeURIComponent(ident.user)}`, {
+        method: 'DELETE'
+      });
+      if (resp.ok) {
+        const el = document.getElementById('file-card-' + fileID);
+        if (el) el.remove();
+      } else {
+        alert('Failed to delete file (' + resp.status + ')');
+      }
     }
 
     // Simulate AI Token Stream locally for verification

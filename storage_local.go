@@ -314,10 +314,59 @@ func (ls *LocalStorage) ServeHTTPStream(w http.ResponseWriter, r *http.Request, 
 	}
 	defer f.Close()
 
-	if meta.ContentType != "" {
-		w.Header().Set("Content-Type", meta.ContentType)
-	}
-	safeFileName := filepath.Base(meta.FileName)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeFileName))
+	safeFileName := setSafeDownloadHeaders(w, meta)
 	http.ServeContent(w, r, safeFileName, meta.CreatedAt, f)
+}
+
+// CleanupStaleUploads removes abandoned chunk upload directories and orphaned temporary files older than maxAge.
+// Returns the number of removed stale upload directories/files.
+func (ls *LocalStorage) CleanupStaleUploads(ctx context.Context, maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+
+	chunksRoot := filepath.Join(ls.baseDir, "chunks")
+	entries, err := os.ReadDir(chunksRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	for _, entry := range entries {
+		select {
+		case <-ctx.Done():
+			return removed, ctx.Err()
+		default:
+		}
+
+		dirPath := filepath.Join(chunksRoot, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+
+		latestMod := info.ModTime()
+		if entry.IsDir() {
+			subEntries, err := os.ReadDir(dirPath)
+			if err == nil {
+				for _, sub := range subEntries {
+					if subInfo, err := sub.Info(); err == nil && subInfo.ModTime().After(latestMod) {
+						latestMod = subInfo.ModTime()
+					}
+				}
+			}
+		}
+
+		if latestMod.Before(cutoff) {
+			if err := os.RemoveAll(dirPath); err == nil {
+				removed++
+			}
+		}
+	}
+
+	return removed, nil
 }

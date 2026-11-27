@@ -8,29 +8,32 @@ Designed to be embedded into any Go backend service across the **Verity ecosyste
 
 ## Features
 
-- ⚡ **Dual Protocols**:
+- ⚡ **Dual Real-Time Transports**:
   - **WebSockets**: Bi-directional messages, active typing indicators, presence tracking.
-  - **Server-Sent Events (SSE)**: HTTP/2-friendly event streaming for process logs and AI tokens.
+  - **Server-Sent Events (SSE)**: HTTP/2-friendly event streaming (`id:` + `event:` + `data:`) for process logs and AI tokens.
 - 🤖 **AI Token & Process Output Streaming**: Dedicated `StreamToken` API tailored for LLM chat responses and command stdout/stderr pipelines.
-- 📦 **Chunked File Streaming**:
-  - Resumable chunk upload handler with bounded memory footprint.
-  - Multi-part file reassembly with SHA-256 integrity validation.
-  - Built-in HTTP Range streaming for audio, video, and logs.
-  - Pluggable storage abstraction (`LocalStorage` included; extensible to S3/MinIO).
-- 🛡️ **Production-Hardened**:
-  - Strict path traversal prevention (`validateID`) rejecting directory escalations.
-  - Atomic metadata persistence (`fsync` + temp file renames) to prevent file corruption on power failure.
-  - Configurable heartbeats, write deadlines, and buffer sizes with slow-consumer drop hooks (`WithOnDrop`).
-  - Graceful shutdown (`hub.Shutdown(ctx)`) with normal closure frames (`CloseNormalClosure`).
-- 🎨 **Embedded Web Console**:
-  - Built-in dark mode web console with room switcher, token streamer, and chunked uploader embedded directly into the Go binary (`//go:embed`).
+- 🔄 **Stream Replay & Reconnect Catch-Up**: Configurable per-room ring buffer (`WithRoomHistorySize`) automatically replays missed messages and tokens via SSE `Last-Event-ID` or WebSocket `?since_id=`.
+- 🌐 **Horizontal Multi-Node Scaling (`Broker`)**: Pluggable PubSub `Broker` interface (`WithBroker`, `MemoryBroker` included; extensible to Redis/NATS) with automatic node-ID loop deduplication.
+- 📦 **Chunked File Streaming & 3 Pluggable Storage Backends**:
+  - Resumable chunk upload handler (`/chunk` + `/complete`), single-pass upload (`/upload`), HTTP Range streaming (`/download`), and authenticated deletion (`/delete`) with SHA-256 verification.
+  - **`LocalStorage`**: Atomic filesystem persistence with stale-chunk garbage collection (`CleanupStaleUploads`, `WithChunkCleanup`).
+  - **`S3Storage`**: Zero-dependency AWS Signature V4 object storage backend compatible with AWS S3, MinIO, and Cloudflare R2.
+  - **`IPFSStorage`**: Zero-dependency IPFS / Kubo RPC & MFS storage backend that pins files, stages chunks in MFS, and enriches `FileMetadata.CustomMeta` with `ipfs_cid` and `ipfs_gateway_url`.
+- 🛡️ **Production Security & Rate Limiting**:
+  - End-to-end `AuthorizerFunc` enforcement across WebSocket, SSE, and all file endpoints with cross-room IDOR protection.
+  - Strict path traversal prevention (`validateID`), XSS-safe download headers (`Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`), and `http.MaxBytesReader` upload limits (`WithMaxChunkSize`, `WithMaxUploadSize`).
+  - WebSocket origin validation (`sameOriginCheck` by default, `WithAllowedOrigins`), inbound message type allowlisting (`WithAllowedClientMessageTypes`), per-client token-bucket rate limiting (`WithClientRateLimit`), and room/connection quotas (`WithMaxClientsPerRoom`, `WithMaxRooms`).
+  - Non-blocking asynchronous `OnMessage` persistence hooks (`WithHistoryBufferSize`).
+- 🎨 **Embedded Web Console & TypeScript/React SDK**:
+  - Built-in adaptive dark/light web console (`veritystream.ConsoleHandler()`) embedded via `//go:embed`.
+  - Official `@veritystream/client` TypeScript SDK and `useVerityStream` React hook in [`./client`](./client).
 
 ---
 
 ## Installation
 
 ```bash
-go get github.com/Natykufsky/veritystream@v0.1.1
+go get github.com/Natykufsky/veritystream@v0.3.0
 ```
 
 ---
@@ -53,17 +56,20 @@ import (
 func main() {
 	ctx := context.Background()
 
-	// 1. Initialize local file storage
+	// 1. Initialize storage (LocalStorage, S3Storage, or IPFSStorage)
 	storage, err := veritystream.NewLocalStorage("./data/streams")
 	if err != nil {
 		panic(err)
 	}
 
-	// 2. Initialize Hub with optional tuning
+	// 2. Initialize Hub with production tuning
 	hub := veritystream.NewHub(
 		storage,
 		veritystream.WithHeartbeat(30*time.Second),
 		veritystream.WithClientSendBufferSize(512),
+		veritystream.WithRoomHistorySize(100),                // Replay last 100 events on reconnect
+		veritystream.WithClientRateLimit(20, 40),             // 20 msgs/sec per client, burst 40
+		veritystream.WithChunkCleanup(15*time.Minute, time.Hour), // Auto-GC abandoned chunk uploads
 	)
 	go hub.Run(ctx)
 
@@ -73,7 +79,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/ws", hub.WebSocketHandler(nil))
 	mux.Handle("/sse", hub.SSEHandler(nil))
-	mux.Handle("/api/files/", http.StripPrefix("/api/files", fileServer.Handler()))
+	mux.Handle("/api/files/", http.StripPrefix("/api/files", fileServer.Handler(nil)))
 
 	// Mount the embedded web console UI
 	mux.Handle("/console", veritystream.ConsoleHandler())
@@ -84,12 +90,39 @@ func main() {
 
 ---
 
-### 2. Stream AI Tokens or Process Logs
-
-Stream step logs or LLM token generations to any room:
+### 2. Storage Backends: Local, S3 / MinIO / R2, and IPFS
 
 ```go
-// Stream step logs or LLM generation chunk by chunk
+// Option A: Local Filesystem
+localStore, err := veritystream.NewLocalStorage("./data/streams")
+
+// Option B: S3 / MinIO / Cloudflare R2 (Zero external SDK dependencies, AWS SigV4)
+s3Store, err := veritystream.NewS3Storage(veritystream.S3Config{
+	Endpoint:        "https://s3.us-east-1.amazonaws.com",
+	Region:          "us-east-1",
+	Bucket:          "my-verity-bucket",
+	AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
+	SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
+	KeyPrefix:       "veritystream",
+})
+
+// Option C: IPFS / Kubo RPC (Content-addressed CIDs + MFS chunk staging)
+ipfsStore, err := veritystream.NewIPFSStorage(veritystream.IPFSConfig{
+	RPCEndpoint: "http://127.0.0.1:5001",
+	GatewayURL:  "https://ipfs.io",
+	BearerToken: os.Getenv("IPFS_RPC_TOKEN"), // optional for Pinata/Infura/QuickNode/cluster
+})
+```
+
+When using `IPFSStorage`, every completed file upload automatically populates:
+- `meta.CustomMeta["ipfs_cid"]` (e.g. `bafybeig...`)
+- `meta.CustomMeta["ipfs_gateway_url"]` (e.g. `https://ipfs.io/ipfs/bafybeig...`)
+
+---
+
+### 3. Stream AI Tokens or Process Logs
+
+```go
 hub.StreamToken("deployer:job-42", "stream-01", "daemon", 0, "Pulling container image...\n", false)
 hub.StreamToken("deployer:job-42", "stream-01", "daemon", 1, "Compiling Go binary...\n", false)
 hub.StreamToken("deployer:job-42", "stream-01", "daemon", 2, "Deploy finished successfully.", true)
@@ -97,14 +130,13 @@ hub.StreamToken("deployer:job-42", "stream-01", "daemon", 2, "Deploy finished su
 
 ---
 
-### 3. Custom Authentication / Room Authorization
+### 4. Custom Authentication & Room Authorization
 
-Pass a custom `AuthorizerFunc` to inspect JWT tokens, sessions, or request headers:
+Pass a custom `AuthorizerFunc` to inspect JWT tokens, sessions, or headers across WebSocket, SSE, and File endpoints:
 
 ```go
 auth := func(r *http.Request, targetRoom string) (veritystream.Identity, bool, error) {
 	token := r.Header.Get("Authorization")
-	// Verify token with your auth service...
 	if token == "" {
 		return veritystream.Identity{}, false, nil
 	}
@@ -118,32 +150,16 @@ auth := func(r *http.Request, targetRoom string) (veritystream.Identity, bool, e
 
 mux.Handle("/ws", hub.WebSocketHandler(auth))
 mux.Handle("/sse", hub.SSEHandler(auth))
+mux.Handle("/api/files/", http.StripPrefix("/api/files", fileServer.Handler(auth)))
 ```
 
 ---
 
-### 4. Run the Example Application
+### 5. Multi-Node Clustering (`Broker`)
 
-```bash
-git clone https://github.com/Natykufsky/veritystream.git
-cd veritystream
-go run ./examples/chat_and_logs/main.go
+Scale horizontally across multiple Go instances by passing any implementation of `veritystream.Broker`:
+
+```go
+broker := veritystream.NewMemoryBroker() // or Redis/NATS Broker implementation
+hub := veritystream.NewHub(storage, veritystream.WithBroker(broker))
 ```
-
-Open your browser at `http://localhost:8080/` to explore the interactive dark-mode console.
-
----
-
-## Testing
-
-Run unit tests and the race detector:
-
-```bash
-go test -v -race ./...
-```
-
----
-
-## License
-
-MIT © [Kufre N Moses](https://github.com/Natykufsky)

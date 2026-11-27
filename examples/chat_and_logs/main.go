@@ -63,7 +63,7 @@ func main() {
 	mux.Handle("/sse", hub.SSEHandler(customAuth))
 
 	// Mount chunked file streaming endpoints under /api/files/
-	mux.Handle("/api/files/", http.StripPrefix("/api/files", fileServer.Handler()))
+	mux.Handle("/api/files/", http.StripPrefix("/api/files", fileServer.Handler(customAuth)))
 
 	// Room metrics endpoint
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {

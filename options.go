@@ -2,6 +2,8 @@ package veritystream
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -25,6 +27,52 @@ type HubConfig struct {
 	OnDrop func(client *Client, msg Message)
 	// MaxChunkSize is the maximum allowed size in bytes for a single uploaded chunk.
 	MaxChunkSize int64
+	// MaxUploadSize is the maximum allowed size in bytes for a single direct upload request.
+	MaxUploadSize int64
+	// AllowedClientMessageTypes restricts which MessageType values clients may send over WebSocket.
+	AllowedClientMessageTypes map[MessageType]bool
+	// HistoryBufferSize sets the async buffer capacity for OnMessage hooks.
+	HistoryBufferSize int
+	// ChunkCleanupInterval specifies how often abandoned chunk directories are scanned and purged (0 disables).
+	ChunkCleanupInterval time.Duration
+	// ChunkMaxAge specifies the maximum age of an inactive chunk upload directory before cleanup.
+	ChunkMaxAge time.Duration
+	// RoomHistorySize sets the per-room in-memory message ring buffer capacity for Last-Event-ID / since_id replay (0 disables).
+	RoomHistorySize int
+	// ClientRateLimit sets the maximum sustained inbound WebSocket messages per second per client (0 disables).
+	ClientRateLimit float64
+	// ClientRateBurst sets the maximum token bucket burst size for inbound WebSocket messages per client.
+	ClientRateBurst int
+	// MaxClientsPerRoom caps how many concurrent clients may connect to a single room (0 = unlimited).
+	MaxClientsPerRoom int
+	// MaxRooms caps how many active rooms the Hub may host concurrently (0 = unlimited).
+	MaxRooms int
+	// Broker enables horizontal multi-node message fan-out across Hub instances.
+	Broker Broker
+}
+
+func sameOriginCheck(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func normalizeOrigin(raw string) (string, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "*" {
+		return "*", true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
 }
 
 // DefaultHubConfig returns a production-ready baseline configuration.
@@ -37,11 +85,17 @@ func DefaultHubConfig() HubConfig {
 		MaxMessageSize:       1024 * 1024, // 1MB
 		BroadcastBufferSize:  2048,
 		ClientSendBufferSize: 256,
-		CheckOrigin: func(r *http.Request) bool {
-			return true // Can be overridden via WithCheckOrigin or WithAllowedOrigins
+		CheckOrigin:          sameOriginCheck,
+		OnDrop:               nil,
+		MaxChunkSize:         32 * 1024 * 1024, // 32MB
+		MaxUploadSize:        64 * 1024 * 1024, // 64MB
+		AllowedClientMessageTypes: map[MessageType]bool{
+			MsgText:   true,
+			MsgTyping: true,
 		},
-		OnDrop:       nil,
-		MaxChunkSize: 32 * 1024 * 1024, // 32MB
+		HistoryBufferSize:    1024,
+		ChunkCleanupInterval: 0,
+		ChunkMaxAge:          24 * time.Hour,
 	}
 }
 
@@ -118,4 +172,130 @@ func WithMaxChunkSize(bytes int64) HubOption {
 		}
 	}
 }
+
+// WithMaxUploadSize sets the maximum request body size allowed for direct file uploads.
+func WithMaxUploadSize(bytes int64) HubOption {
+	return func(c *HubConfig) {
+		if bytes > 0 {
+			c.MaxUploadSize = bytes
+		}
+	}
+}
+
+// WithAllowedOrigins restricts WebSocket upgrades to requests matching the given origins (or "*" for any).
+func WithAllowedOrigins(origins ...string) HubOption {
+	return func(c *HubConfig) {
+		allowAll := false
+		allowed := make(map[string]bool, len(origins))
+		for _, o := range origins {
+			norm, ok := normalizeOrigin(o)
+			if !ok {
+				continue
+			}
+			if norm == "*" {
+				allowAll = true
+				continue
+			}
+			allowed[norm] = true
+		}
+
+		c.CheckOrigin = func(r *http.Request) bool {
+			if allowAll {
+				return true
+			}
+			origin := r.Header.Get("Origin")
+			if origin == "" {
+				return true
+			}
+			norm, ok := normalizeOrigin(origin)
+			return ok && allowed[norm]
+		}
+	}
+}
+
+// WithAllowedClientMessageTypes sets which MessageType values WebSocket clients may publish.
+// Passing no types disables all inbound client WebSocket messages (read-only).
+func WithAllowedClientMessageTypes(types ...MessageType) HubOption {
+	return func(c *HubConfig) {
+		allowed := make(map[MessageType]bool, len(types))
+		for _, t := range types {
+			if t != "" {
+				allowed[t] = true
+			}
+		}
+		c.AllowedClientMessageTypes = allowed
+	}
+}
+
+// WithHistoryBufferSize configures the capacity of the asynchronous OnMessage hook queue.
+func WithHistoryBufferSize(size int) HubOption {
+	return func(c *HubConfig) {
+		if size > 0 {
+			c.HistoryBufferSize = size
+		}
+	}
+}
+
+// WithChunkCleanup configures periodic garbage collection of abandoned multi-part chunk uploads.
+func WithChunkCleanup(interval, maxAge time.Duration) HubOption {
+	return func(c *HubConfig) {
+		if interval > 0 {
+			c.ChunkCleanupInterval = interval
+		}
+		if maxAge > 0 {
+			c.ChunkMaxAge = maxAge
+		}
+	}
+}
+
+// WithRoomHistorySize enables a per-room in-memory ring buffer of size n for SSE Last-Event-ID and WebSocket since_id replay.
+func WithRoomHistorySize(size int) HubOption {
+	return func(c *HubConfig) {
+		if size > 0 {
+			c.RoomHistorySize = size
+		}
+	}
+}
+
+// WithClientRateLimit enforces a token-bucket rate limit on inbound WebSocket messages per client.
+func WithClientRateLimit(msgsPerSecond float64, burst int) HubOption {
+	return func(c *HubConfig) {
+		if msgsPerSecond > 0 {
+			c.ClientRateLimit = msgsPerSecond
+			if burst <= 0 {
+				burst = 1
+			}
+			c.ClientRateBurst = burst
+		}
+	}
+}
+
+// WithMaxClientsPerRoom sets the maximum concurrent connections permitted in any single room.
+func WithMaxClientsPerRoom(max int) HubOption {
+	return func(c *HubConfig) {
+		if max > 0 {
+			c.MaxClientsPerRoom = max
+		}
+	}
+}
+
+// WithMaxRooms sets the maximum concurrent active rooms permitted on the Hub.
+func WithMaxRooms(max int) HubOption {
+	return func(c *HubConfig) {
+		if max > 0 {
+			c.MaxRooms = max
+		}
+	}
+}
+
+// WithBroker attaches a distributed PubSub Broker for horizontal scaling across multiple Hub nodes.
+func WithBroker(broker Broker) HubOption {
+	return func(c *HubConfig) {
+		c.Broker = broker
+	}
+}
+
+
+
+
 

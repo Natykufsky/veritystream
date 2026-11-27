@@ -17,7 +17,53 @@ import (
 var (
 	// ErrHubClosed is returned or indicated when the hub has been shut down.
 	ErrHubClosed = errors.New("veritystream: hub is closed")
+	// ErrQuotaExceeded is returned when a room or hub capacity limit is reached.
+	ErrQuotaExceeded = errors.New("veritystream: connection quota exceeded")
 )
+
+type tokenBucket struct {
+	mu         sync.Mutex
+	rate       float64
+	burst      float64
+	tokens     float64
+	lastRefill time.Time
+}
+
+func newTokenBucket(rate float64, burst int) *tokenBucket {
+	if rate <= 0 {
+		return nil
+	}
+	if burst <= 0 {
+		burst = 1
+	}
+	return &tokenBucket{
+		rate:       rate,
+		burst:      float64(burst),
+		tokens:     float64(burst),
+		lastRefill: time.Now(),
+	}
+}
+
+func (tb *tokenBucket) allow() bool {
+	if tb == nil {
+		return true
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	now := time.Now()
+	elapsed := now.Sub(tb.lastRefill).Seconds()
+	tb.lastRefill = now
+	tb.tokens += elapsed * tb.rate
+	if tb.tokens > tb.burst {
+		tb.tokens = tb.burst
+	}
+	if tb.tokens < 1.0 {
+		return false
+	}
+	tb.tokens -= 1.0
+	return true
+}
 
 // Client represents a connected user/agent session in a room.
 type Client struct {
@@ -31,6 +77,7 @@ type Client struct {
 	closed     chan struct{}
 	closeOnce  sync.Once
 	isClosed   atomic.Bool
+	limiter    *tokenBucket
 }
 
 // IsClosed returns whether the client has been closed.
@@ -38,13 +85,66 @@ func (c *Client) IsClosed() bool {
 	return c.isClosed.Load()
 }
 
+type roomRingBuffer struct {
+	items []Message
+	head  int
+	count int
+	cap   int
+}
+
+func newRoomRingBuffer(capacity int) *roomRingBuffer {
+	return &roomRingBuffer{
+		items: make([]Message, capacity),
+		cap:   capacity,
+	}
+}
+
+func (rb *roomRingBuffer) append(msg Message) {
+	if rb == nil || rb.cap <= 0 {
+		return
+	}
+	idx := (rb.head + rb.count) % rb.cap
+	if rb.count < rb.cap {
+		rb.items[idx] = msg
+		rb.count++
+	} else {
+		rb.items[rb.head] = msg
+		rb.head = (rb.head + 1) % rb.cap
+	}
+}
+
+func (rb *roomRingBuffer) sliceSince(sinceID string) []Message {
+	if rb == nil || rb.count == 0 {
+		return nil
+	}
+	all := make([]Message, rb.count)
+	for i := 0; i < rb.count; i++ {
+		all[i] = rb.items[(rb.head+i)%rb.cap]
+	}
+	if sinceID == "" {
+		return all
+	}
+	for i, m := range all {
+		if m.ID == sinceID {
+			if i+1 < len(all) {
+				return all[i+1:]
+			}
+			return nil
+		}
+	}
+	return all
+}
+
 // Hub manages active rooms, participant connections, and message dispatch.
 type Hub struct {
 	mu           sync.RWMutex
+	nodeID       string
 	rooms        map[string]map[*Client]bool
+	roomHistory  map[string]*roomRingBuffer
 	broadcast    chan Message
 	register     chan *Client
 	unregister   chan *Client
+	historyQueue chan Message
 	storage      StorageBackend
 	historyHooks []func(msg Message)
 	config       HubConfig
@@ -53,6 +153,10 @@ type Hub struct {
 	closed   chan struct{}
 	shutdown atomic.Bool
 	wg       sync.WaitGroup
+
+	messagesPublishedTotal atomic.Uint64
+	messagesDroppedTotal   atomic.Uint64
+	rateLimitedTotal       atomic.Uint64
 }
 
 // NewHub creates a new streaming Hub with optional configurations.
@@ -67,14 +171,22 @@ func NewHub(storage StorageBackend, opts ...HubOption) *Hub {
 		storage = ls
 	}
 
+	histBuf := cfg.HistoryBufferSize
+	if histBuf <= 0 {
+		histBuf = 1024
+	}
+
 	h := &Hub{
-		rooms:      make(map[string]map[*Client]bool),
-		broadcast:  make(chan Message, cfg.BroadcastBufferSize),
-		register:   make(chan *Client, 256),
-		unregister: make(chan *Client, 256),
-		storage:    storage,
-		config:     cfg,
-		closed:     make(chan struct{}),
+		nodeID:       uuid.NewString(),
+		rooms:        make(map[string]map[*Client]bool),
+		roomHistory:  make(map[string]*roomRingBuffer),
+		broadcast:    make(chan Message, cfg.BroadcastBufferSize),
+		register:     make(chan *Client, 256),
+		unregister:   make(chan *Client, 256),
+		historyQueue: make(chan Message, histBuf),
+		storage:      storage,
+		config:       cfg,
+		closed:       make(chan struct{}),
 	}
 
 	h.upgrader = websocket.Upgrader{
@@ -103,8 +215,91 @@ func (h *Hub) OnMessage(fn func(msg Message)) {
 	h.historyHooks = append(h.historyHooks, fn)
 }
 
+func (h *Hub) dispatchHistoryHooks(msg Message) {
+	h.mu.RLock()
+	hooks := append([]func(msg Message){}, h.historyHooks...)
+	h.mu.RUnlock()
+	for _, hook := range hooks {
+		hook(msg)
+	}
+}
+
+func (h *Hub) runHistoryWorker() {
+	defer h.wg.Done()
+	for {
+		select {
+		case msg := <-h.historyQueue:
+			h.dispatchHistoryHooks(msg)
+		case <-h.closed:
+			for {
+				select {
+				case msg := <-h.historyQueue:
+					h.dispatchHistoryHooks(msg)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (h *Hub) runChunkCleaner(ctx context.Context) {
+	defer h.wg.Done()
+	cleaner, ok := h.storage.(StaleUploadCleaner)
+	if !ok || h.config.ChunkCleanupInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(h.config.ChunkCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.closed:
+			return
+		case <-ticker.C:
+			_, _ = cleaner.CleanupStaleUploads(ctx, h.config.ChunkMaxAge)
+		}
+	}
+}
+
+func (h *Hub) runBrokerSubscriber(ctx context.Context) {
+	defer h.wg.Done()
+	if h.config.Broker == nil {
+		return
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-h.closed:
+			cancel()
+		case <-subCtx.Done():
+		}
+	}()
+	_ = h.config.Broker.Subscribe(subCtx, func(env BrokerEnvelope) {
+		if env.NodeID == h.nodeID {
+			return
+		}
+		h.publishLocal(env.Message)
+	})
+}
+
 // Run executes the core event routing loop until ctx is cancelled or Shutdown is called.
 func (h *Hub) Run(ctx context.Context) {
+	h.wg.Add(1)
+	go h.runHistoryWorker()
+
+	if h.config.ChunkCleanupInterval > 0 {
+		h.wg.Add(1)
+		go h.runChunkCleaner(ctx)
+	}
+
+	if h.config.Broker != nil {
+		h.wg.Add(1)
+		go h.runBrokerSubscriber(ctx)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -151,6 +346,16 @@ func (h *Hub) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
+			if h.config.RoomHistorySize > 0 && msg.Type != MsgPresence && msg.Type != MsgTyping {
+				h.mu.Lock()
+				rb := h.roomHistory[msg.RoomID]
+				if rb == nil {
+					rb = newRoomRingBuffer(h.config.RoomHistorySize)
+					h.roomHistory[msg.RoomID] = rb
+				}
+				rb.append(msg)
+				h.mu.Unlock()
+			}
 			h.mu.RLock()
 			clients := h.rooms[msg.RoomID]
 			for client := range clients {
@@ -161,16 +366,20 @@ func (h *Hub) Run(ctx context.Context) {
 				case client.send <- msg:
 				default:
 					// Backpressure: client send buffer is full
+					h.messagesDroppedTotal.Add(1)
 					if h.config.OnDrop != nil {
 						h.config.OnDrop(client, msg)
 					}
 				}
 			}
-			hooks := append([]func(msg Message){}, h.historyHooks...)
+			hasHooks := len(h.historyHooks) > 0
 			h.mu.RUnlock()
 
-			for _, hook := range hooks {
-				hook(msg)
+			if hasHooks {
+				select {
+				case h.historyQueue <- msg:
+				default:
+				}
 			}
 		}
 	}
@@ -202,8 +411,7 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// Publish enqueues a message to be broadcasted to its room.
-func (h *Hub) Publish(msg Message) {
+func (h *Hub) publishLocal(msg Message) {
 	if h.shutdown.Load() {
 		return
 	}
@@ -218,8 +426,32 @@ func (h *Hub) Publish(msg Message) {
 	case <-h.closed:
 		return
 	case h.broadcast <- msg:
+		h.messagesPublishedTotal.Add(1)
 	default:
 		// Broadcast channel full; drop or log
+		h.messagesDroppedTotal.Add(1)
+	}
+}
+
+// Publish enqueues a message to be broadcasted to its room across this Hub and any configured Broker.
+func (h *Hub) Publish(msg Message) {
+	if h.shutdown.Load() {
+		return
+	}
+	if msg.ID == "" {
+		msg.ID = uuid.NewString()
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+
+	h.publishLocal(msg)
+
+	if h.config.Broker != nil {
+		_ = h.config.Broker.Publish(context.Background(), BrokerEnvelope{
+			NodeID:  h.nodeID,
+			Message: msg,
+		})
 	}
 }
 
@@ -242,6 +474,59 @@ func (h *Hub) StreamToken(roomID, streamID, senderID string, index int, chunk st
 		Payload:   payload,
 		CreatedAt: time.Now().UTC(),
 	})
+}
+
+// StreamWriter implements io.WriteCloser so callers can pipe exec.Cmd stdout/stderr,
+// io.Copy, or LLM token streams directly into a VerityStream room.
+type StreamWriter struct {
+	mu       sync.Mutex
+	hub      *Hub
+	roomID   string
+	streamID string
+	senderID string
+	index    int
+	closed   bool
+}
+
+// NewStreamWriter creates an io.WriteCloser that emits each Write call as an incremental
+// MsgStreamToken event and emits a terminal MsgStreamEnd event on Close().
+func (h *Hub) NewStreamWriter(roomID, streamID, senderID string) *StreamWriter {
+	return &StreamWriter{
+		hub:      h,
+		roomID:   roomID,
+		streamID: streamID,
+		senderID: senderID,
+	}
+}
+
+// Write publishes p as a non-terminal MsgStreamToken chunk and increments the token index.
+func (sw *StreamWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.closed {
+		return 0, ErrHubClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	idx := sw.index
+	sw.index++
+	sw.hub.StreamToken(sw.roomID, sw.streamID, sw.senderID, idx, string(p), false)
+	return len(p), nil
+}
+
+// Close emits a terminal MsgStreamEnd frame with done=true.
+func (sw *StreamWriter) Close() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.closed {
+		return nil
+	}
+	sw.closed = true
+	idx := sw.index
+	sw.index++
+	sw.hub.StreamToken(sw.roomID, sw.streamID, sw.senderID, idx, "", true)
+	return nil
 }
 
 // BroadcastPresence sends an online/offline or custom status update.
@@ -271,11 +556,63 @@ func (c *Client) Close() {
 	})
 }
 
+// RoomHistory returns buffered messages for a room since sinceID (or all buffered messages if sinceID is empty).
+func (h *Hub) RoomHistory(roomID, sinceID string) []Message {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	rb := h.roomHistory[roomID]
+	if rb == nil {
+		return nil
+	}
+	return rb.sliceSince(sinceID)
+}
+
+func (h *Hub) enqueueReplay(client *Client, r *http.Request) {
+	if h.config.RoomHistorySize <= 0 {
+		return
+	}
+	sinceID := r.Header.Get("Last-Event-ID")
+	if sinceID == "" {
+		sinceID = r.URL.Query().Get("since_id")
+	}
+	if sinceID == "" && r.URL.Query().Get("replay") != "1" && r.URL.Query().Get("replay") != "true" {
+		return
+	}
+	for _, msg := range h.RoomHistory(client.RoomID, sinceID) {
+		select {
+		case client.send <- msg:
+		default:
+			return
+		}
+	}
+}
+
+func (h *Hub) canAdmitClient(roomID string) bool {
+	if h.config.MaxRooms <= 0 && h.config.MaxClientsPerRoom <= 0 {
+		return true
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	clients, roomExists := h.rooms[roomID]
+	if !roomExists && h.config.MaxRooms > 0 && len(h.rooms) >= h.config.MaxRooms {
+		return false
+	}
+	if roomExists && h.config.MaxClientsPerRoom > 0 && len(clients) >= h.config.MaxClientsPerRoom {
+		return false
+	}
+	return true
+}
+
 // HandleWebSocket upgrades and attaches a WebSocket client to a room.
 func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, roomID, clientID, senderName string) error {
 	if h.shutdown.Load() {
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return ErrHubClosed
+	}
+	if !h.canAdmitClient(roomID) {
+		http.Error(w, "Too Many Requests: capacity quota exceeded", http.StatusTooManyRequests)
+		return ErrQuotaExceeded
 	}
 
 	conn, err := h.upgrader.Upgrade(w, r, nil)
@@ -291,7 +628,10 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, roomID, cl
 		ws:         conn,
 		send:       make(chan Message, h.config.ClientSendBufferSize),
 		closed:     make(chan struct{}),
+		limiter:    newTokenBucket(h.config.ClientRateLimit, h.config.ClientRateBurst),
 	}
+
+	h.enqueueReplay(client, r)
 
 	select {
 	case <-h.closed:
@@ -319,6 +659,10 @@ func (h *Hub) HandleSSE(w http.ResponseWriter, r *http.Request, roomID, clientID
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !h.canAdmitClient(roomID) {
+		http.Error(w, "Too Many Requests: capacity quota exceeded", http.StatusTooManyRequests)
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -339,6 +683,8 @@ func (h *Hub) HandleSSE(w http.ResponseWriter, r *http.Request, roomID, clientID
 		send:   make(chan Message, h.config.ClientSendBufferSize),
 		closed: make(chan struct{}),
 	}
+
+	h.enqueueReplay(client, r)
 
 	select {
 	case <-h.closed:
@@ -371,7 +717,7 @@ func (h *Hub) HandleSSE(w http.ResponseWriter, r *http.Request, roomID, clientID
 			if err != nil {
 				continue
 			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.Type, data)
+			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", msg.ID, msg.Type, data)
 			flusher.Flush()
 		}
 	}
@@ -406,6 +752,13 @@ func (c *Client) wsWritePump() {
 	}
 }
 
+func (h *Hub) isClientMessageTypeAllowed(t MessageType) bool {
+	if h.config.AllowedClientMessageTypes == nil {
+		return t == MsgText || t == MsgTyping
+	}
+	return h.config.AllowedClientMessageTypes[t]
+}
+
 func (c *Client) wsReadPump() {
 	defer func() {
 		select {
@@ -427,6 +780,19 @@ func (c *Client) wsReadPump() {
 		if err := c.ws.ReadJSON(&incoming); err != nil {
 			break
 		}
+		if !c.hub.isClientMessageTypeAllowed(incoming.Type) {
+			continue
+		}
+		if !c.limiter.allow() {
+			c.hub.rateLimitedTotal.Add(1)
+			c.hub.messagesDroppedTotal.Add(1)
+			if c.hub.config.OnDrop != nil {
+				c.hub.config.OnDrop(c, incoming)
+			}
+			continue
+		}
+		incoming.ID = ""
+		incoming.CreatedAt = time.Time{}
 		incoming.RoomID = c.RoomID
 		incoming.SenderID = c.ID
 		incoming.SenderName = c.SenderName

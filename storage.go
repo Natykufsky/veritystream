@@ -36,3 +36,9 @@ type StorageBackend interface {
 	// Delete removes the file by ID.
 	Delete(ctx context.Context, fileID string) error
 }
+
+// StaleUploadCleaner is an optional interface implemented by storage backends
+// that support garbage-collecting abandoned multi-part upload chunks.
+type StaleUploadCleaner interface {
+	CleanupStaleUploads(ctx context.Context, maxAge time.Duration) (int, error)
+}
