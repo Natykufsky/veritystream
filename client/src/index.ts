@@ -1,6 +1,7 @@
 import {
   ClientOptions,
   FileMetadata,
+  HistoryQueryOptions,
   Message,
   MessageListener,
   StatusListener,
@@ -38,6 +39,7 @@ export class VerityStreamClient {
       token: options.token,
       protocol: options.protocol || 'ws',
       fileEndpoint: (options.fileEndpoint || '/api/files').replace(/\/$/, ''),
+      historyEndpoint: (options.historyEndpoint || '/history').replace(/\/$/, ''),
       autoReconnect: options.autoReconnect ?? true,
       reconnectInterval: options.reconnectInterval ?? 2000,
       maxReconnectAttempts: options.maxReconnectAttempts ?? 10
@@ -350,6 +352,51 @@ export class VerityStreamClient {
       query.set('token', this.opts.token);
     }
     return `${httpUrl}${this.opts.fileEndpoint}/download?${query.toString()}`;
+  }
+
+  /**
+   * Fetch persisted room message history from the server's HistoryHandler.
+   */
+  public async fetchHistory(options: HistoryQueryOptions = {}): Promise<Message[]> {
+    const httpUrl = this.getHttpBaseUrl();
+    const query = new URLSearchParams({
+      room: this.opts.room
+    });
+    if (options.sinceId) query.set('since_id', options.sinceId);
+    if (options.before) query.set('before', options.before);
+    if (options.limit) query.set('limit', String(options.limit));
+
+    const res = await fetch(`${httpUrl}${this.opts.historyEndpoint}?${query.toString()}`, {
+      method: 'GET',
+      headers: this.getAuthHeaders()
+    });
+    if (!res.ok) {
+      throw new Error(`History fetch failed with status ${res.status}`);
+    }
+    const messages: Message[] = await res.json();
+    for (const m of messages) {
+      if (m.id) {
+        this.lastMessageId = m.id;
+      }
+    }
+    return messages;
+  }
+
+  /**
+   * Delete persisted room message history on the server.
+   */
+  public async deleteHistory(): Promise<void> {
+    const httpUrl = this.getHttpBaseUrl();
+    const query = new URLSearchParams({
+      room: this.opts.room
+    });
+    const res = await fetch(`${httpUrl}${this.opts.historyEndpoint}?${query.toString()}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
+    });
+    if (!res.ok) {
+      throw new Error(`History delete failed with status ${res.status}`);
+    }
   }
 
   /**

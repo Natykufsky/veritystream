@@ -1,6 +1,7 @@
 package veritystream
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -396,12 +397,19 @@ func (fs *FileServer) handleDelete(w http.ResponseWriter, r *http.Request, auth 
 		return
 	}
 
+	if ms := fs.hub.Config().MetadataStore; ms != nil {
+		_ = ms.DeleteFileMetadata(r.Context(), meta.ID)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"deleted"}`))
 }
 
 func (fs *FileServer) broadcastFileEvent(meta FileMetadata) {
+	if ms := fs.hub.Config().MetadataStore; ms != nil {
+		_ = ms.SaveFileMetadata(context.Background(), meta)
+	}
 	if meta.RoomID == "" {
 		return
 	}

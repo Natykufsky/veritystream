@@ -57,10 +57,18 @@ export interface ClientOptions {
   protocol?: 'ws' | 'sse';
   /** Base path for file uploads/downloads (defaults to "/api/files") */
   fileEndpoint?: string;
+  /** Base path for room message history queries (defaults to "/history") */
+  historyEndpoint?: string;
   /** Automatically reconnect on network drop (defaults to true) */
   autoReconnect?: boolean;
   reconnectInterval?: number;
   maxReconnectAttempts?: number;
+}
+
+export interface HistoryQueryOptions {
+  sinceId?: string;
+  before?: string;
+  limit?: number;
 }
 
 export type MessageListener<T = unknown> = (msg: Message<T>) => void;

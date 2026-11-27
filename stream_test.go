@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1315,5 +1317,306 @@ func TestHub_StreamWriterAndPrometheusMetrics(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "veritystream_messages_published_total 3") {
 		t.Fatalf("Expected veritystream_messages_published_total 3 in metrics output, got:\n%s", body)
+	}
+}
+
+func TestHub_KVStoreAndHistoryHandler(t *testing.T) {
+	tmpDir, _ := os.MkdirTemp("", "veritystream_kvstore_*")
+	defer os.RemoveAll(tmpDir)
+
+	storage, _ := veritystream.NewLocalStorage(tmpDir)
+	kvStore := veritystream.NewKVStore(veritystream.NewMemoryKVBackend(), "testkv")
+
+	hub := veritystream.NewHub(
+		storage,
+		veritystream.WithMessageStore(kvStore),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Run(ctx)
+
+	// 1. Publish a chat message + a 3-chunk LLM stream (which should consolidate into 1 DB row)
+	hub.Publish(veritystream.Message{
+		ID:         "m-chat-1",
+		RoomID:     "db-room",
+		SenderID:   "alice",
+		SenderName: "Alice",
+		Type:       veritystream.MsgText,
+		Payload:    json.RawMessage(`"Persisted hello!"`),
+	})
+	hub.StreamToken("db-room", "llm-99", "assistant", 0, "Part A ", false)
+	hub.StreamToken("db-room", "llm-99", "assistant", 1, "Part B ", false)
+	hub.StreamToken("db-room", "llm-99", "assistant", 2, "Part C", true)
+
+	time.Sleep(60 * time.Millisecond)
+
+	// 2. Test HistoryHandler GET /history (happy path, auth, IDOR, validation)
+	auth := func(r *http.Request, targetRoom string) (veritystream.Identity, bool, error) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer token-db-room":
+			return veritystream.Identity{ClientID: "alice", RoomID: "db-room"}, true, nil
+		case "Bearer token-other-room":
+			return veritystream.Identity{ClientID: "bob", RoomID: "other-room"}, true, nil
+		default:
+			return veritystream.Identity{}, false, nil
+		}
+	}
+	histHandler := hub.HistoryHandler(auth)
+
+	// 401 Unauthorized
+	req401 := httptest.NewRequest(http.MethodGet, "/history?room=db-room", nil)
+	rec401 := httptest.NewRecorder()
+	histHandler.ServeHTTP(rec401, req401)
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 from HistoryHandler, got %d", rec401.Code)
+	}
+
+	// 403 Forbidden (IDOR cross-room query)
+	req403 := httptest.NewRequest(http.MethodGet, "/history?room=db-room", nil)
+	req403.Header.Set("Authorization", "Bearer token-other-room")
+	rec403 := httptest.NewRecorder()
+	histHandler.ServeHTTP(rec403, req403)
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 from HistoryHandler cross-room, got %d", rec403.Code)
+	}
+
+	// 200 OK — should return 2 records: 1 MsgText + 1 consolidated MsgStreamEnd ("Part A Part B Part C")
+	req200 := httptest.NewRequest(http.MethodGet, "/history?room=db-room&limit=10", nil)
+	req200.Header.Set("Authorization", "Bearer token-db-room")
+	rec200 := httptest.NewRecorder()
+	histHandler.ServeHTTP(rec200, req200)
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("Expected 200 from HistoryHandler, got %d: %s", rec200.Code, rec200.Body.String())
+	}
+
+	var history []veritystream.Message
+	if err := json.Unmarshal(rec200.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("Expected 2 persisted messages (1 chat + 1 consolidated stream), got %d: %+v", len(history), history)
+	}
+	var streamPayload veritystream.StreamTokenPayload
+	_ = json.Unmarshal(history[1].Payload, &streamPayload)
+	if streamPayload.Chunk != "Part A Part B Part C" || !streamPayload.Done {
+		t.Fatalf("Expected consolidated stream chunk 'Part A Part B Part C', got %+v", streamPayload)
+	}
+
+	// 3. Test FileMetadata persistence via MetadataStore on upload & delete
+	fs := veritystream.NewFileServer(hub)
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	_ = mw.WriteField("room_id", "db-room")
+	fw, _ := mw.CreateFormFile("file", "doc.txt")
+	_, _ = fw.Write([]byte("stored file content"))
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/upload", &b)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRec := httptest.NewRecorder()
+	fs.HandleDirectUpload(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("Upload failed: %d", upRec.Code)
+	}
+
+	files, err := kvStore.ListRoomFiles(ctx, "db-room", 10)
+	if err != nil || len(files) != 1 || files[0].FileName != "doc.txt" {
+		t.Fatalf("Expected 1 file metadata persisted in KVStore, got %+v (err=%v)", files, err)
+	}
+
+	// 4. DELETE /history clears persisted room history
+	reqDel := httptest.NewRequest(http.MethodDelete, "/history?room=db-room", nil)
+	reqDel.Header.Set("Authorization", "Bearer token-db-room")
+	recDel := httptest.NewRecorder()
+	histHandler.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("Expected 200 on DELETE /history, got %d", recDel.Code)
+	}
+
+	remaining, _ := kvStore.ListMessages(ctx, veritystream.HistoryQuery{RoomID: "db-room"})
+	if len(remaining) != 0 {
+		t.Fatalf("Expected 0 messages after DELETE /history, got %d", len(remaining))
+	}
+}
+
+// mockSQLDriver implements database/sql/driver in-memory to verify SQLStore across Postgres ($1) and MySQL/SQLite (?) dialects.
+type mockSQLState struct {
+	mu       sync.RWMutex
+	messages [][]driver.Value
+	files    [][]driver.Value
+	queries  []string
+}
+
+type mockSQLDriver struct{ state *mockSQLState }
+type mockSQLConn struct{ state *mockSQLState }
+type mockSQLResult struct{}
+type mockSQLRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (d *mockSQLDriver) Open(string) (driver.Conn, error)  { return &mockSQLConn{state: d.state}, nil }
+func (c *mockSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *mockSQLConn) Close() error                        { return nil }
+func (c *mockSQLConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (mockSQLResult) LastInsertId() (int64, error)         { return 1, nil }
+func (mockSQLResult) RowsAffected() (int64, error)         { return 1, nil }
+func (r *mockSQLRows) Columns() []string                   { return r.cols }
+func (r *mockSQLRows) Close() error                        { return nil }
+func (r *mockSQLRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func (c *mockSQLConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.queries = append(c.state.queries, query)
+
+	vals := make([]driver.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+
+	switch {
+	case strings.HasPrefix(query, "INSERT INTO veritystream_messages"):
+		c.state.messages = append(c.state.messages, vals)
+	case strings.HasPrefix(query, "DELETE FROM veritystream_messages"):
+		room := vals[0]
+		filtered := c.state.messages[:0]
+		for _, row := range c.state.messages {
+			if row[1] != room {
+				filtered = append(filtered, row)
+			}
+		}
+		c.state.messages = filtered
+	case strings.HasPrefix(query, "INSERT INTO veritystream_files"):
+		c.state.files = append(c.state.files, vals)
+	case strings.HasPrefix(query, "DELETE FROM veritystream_files"):
+		id := vals[0]
+		filtered := c.state.files[:0]
+		for _, row := range c.state.files {
+			if row[0] != id {
+				filtered = append(filtered, row)
+			}
+		}
+		c.state.files = filtered
+	}
+	return mockSQLResult{}, nil
+}
+
+func (c *mockSQLConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.state.mu.RLock()
+	defer c.state.mu.RUnlock()
+
+	if strings.Contains(query, "FROM veritystream_messages") {
+		room := args[0].Value
+		var matched [][]driver.Value
+		for _, row := range c.state.messages {
+			if row[1] == room {
+				matched = append(matched, row)
+			}
+		}
+		return &mockSQLRows{
+			cols: []string{"id", "room_id", "sender_id", "sender_name", "msg_type", "payload", "created_at_ns"},
+			rows: matched,
+		}, nil
+	}
+
+	if strings.Contains(query, "FROM veritystream_files") {
+		filterVal := args[0].Value
+		byID := strings.Contains(query, "WHERE id =")
+		var matched [][]driver.Value
+		for _, row := range c.state.files {
+			if (byID && row[0] == filterVal) || (!byID && row[1] == filterVal) {
+				matched = append(matched, row)
+			}
+		}
+		return &mockSQLRows{
+			cols: []string{"id", "room_id", "uploader_id", "file_name", "content_type", "size", "sha256", "custom_meta", "created_at_ns"},
+			rows: matched,
+		}, nil
+	}
+	return &mockSQLRows{}, nil
+}
+
+func TestSQLStore_PostgresMySQLAndSQLiteDialects(t *testing.T) {
+	state := &mockSQLState{}
+	sql.Register("verity_mock_sql", &mockSQLDriver{state: state})
+
+	db, err := sql.Open("verity_mock_sql", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+
+	for _, dialect := range []veritystream.SQLDialect{
+		veritystream.DialectPostgres,
+		veritystream.DialectMySQL,
+		veritystream.DialectSQLite,
+	} {
+		store, err := veritystream.NewSQLStore(veritystream.SQLStoreConfig{
+			DB:      db,
+			Dialect: dialect,
+		})
+		if err != nil {
+			t.Fatalf("NewSQLStore(%s) failed: %v", dialect, err)
+		}
+
+		if err := store.EnsureSchema(ctx); err != nil {
+			t.Fatalf("EnsureSchema(%s) failed: %v", dialect, err)
+		}
+
+		roomID := "sql-room-" + string(dialect)
+		msgID := "sql-msg-" + string(dialect)
+		if err := store.SaveMessage(ctx, veritystream.Message{
+			ID:         msgID,
+			RoomID:     roomID,
+			SenderID:   "user-sql",
+			SenderName: "SQLUser",
+			Type:       veritystream.MsgText,
+			Payload:    json.RawMessage(`"hello sql"`),
+			CreatedAt:  time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("SaveMessage(%s) failed: %v", dialect, err)
+		}
+
+		msgs, err := store.ListMessages(ctx, veritystream.HistoryQuery{RoomID: roomID})
+		if err != nil || len(msgs) != 1 || msgs[0].ID != msgID {
+			t.Fatalf("ListMessages(%s) expected 1 msg, got %+v (err=%v)", dialect, msgs, err)
+		}
+
+		fileID := "sql-file-" + string(dialect)
+		if err := store.SaveFileMetadata(ctx, veritystream.FileMetadata{
+			ID:          fileID,
+			RoomID:      roomID,
+			UploaderID:  "user-sql",
+			FileName:    "schema.sql",
+			ContentType: "text/plain",
+			Size:        42,
+			SHA256:      "abc123",
+			CustomMeta:  map[string]string{"dialect": string(dialect)},
+		}); err != nil {
+			t.Fatalf("SaveFileMetadata(%s) failed: %v", dialect, err)
+		}
+
+		fMeta, err := store.GetFileMetadata(ctx, fileID)
+		if err != nil || fMeta.CustomMeta["dialect"] != string(dialect) {
+			t.Fatalf("GetFileMetadata(%s) failed: %+v (err=%v)", dialect, fMeta, err)
+		}
+
+		if err := store.DeleteFileMetadata(ctx, fileID); err != nil {
+			t.Fatalf("DeleteFileMetadata(%s) failed: %v", dialect, err)
+		}
+		if err := store.DeleteRoomHistory(ctx, roomID); err != nil {
+			t.Fatalf("DeleteRoomHistory(%s) failed: %v", dialect, err)
+		}
 	}
 }

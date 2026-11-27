@@ -164,5 +164,36 @@ test('VerityStreamClient: uploadFile, deleteFile, and getDownloadUrl forward Bea
   assert.ok(dlUrl.includes('room=sec-room'));
   assert.ok(dlUrl.includes('token=secret-jwt'));
 
+  // Test fetchHistory & deleteHistory
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    if (init.method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: 'hist-msg-55',
+            room_id: 'sec-room',
+            sender_id: 'user-1',
+            type: 'text',
+            payload: 'from database',
+            created_at: new Date().toISOString()
+          }
+        ]
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'history_deleted' }) };
+  };
+
+  const history = await client.fetchHistory({ limit: 25 });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, 'hist-msg-55');
+  assert.ok(fetchCalls[4].url.includes('/history?room=sec-room&limit=25'));
+  assert.equal(fetchCalls[4].init.headers['Authorization'], 'Bearer secret-jwt');
+
+  await client.deleteHistory();
+  assert.equal(fetchCalls[5].init.method, 'DELETE');
+
   client.destroy();
 });

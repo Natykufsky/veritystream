@@ -49,6 +49,13 @@ type HubConfig struct {
 	MaxRooms int
 	// Broker enables horizontal multi-node message fan-out across Hub instances.
 	Broker Broker
+	// MessageStore persists room messages and consolidated token streams into SQL or NoSQL databases.
+	MessageStore MessageStore
+	// MetadataStore persists uploaded FileMetadata records into SQL or NoSQL databases.
+	MetadataStore MetadataStore
+	// ConsolidateStreams controls whether incremental MsgStreamToken chunks are accumulated and saved
+	// as a single database record when MsgStreamEnd arrives (defaults to true).
+	ConsolidateStreams bool
 }
 
 func sameOriginCheck(r *http.Request) bool {
@@ -96,6 +103,7 @@ func DefaultHubConfig() HubConfig {
 		HistoryBufferSize:    1024,
 		ChunkCleanupInterval: 0,
 		ChunkMaxAge:          24 * time.Hour,
+		ConsolidateStreams:   true,
 	}
 }
 
@@ -294,6 +302,36 @@ func WithBroker(broker Broker) HubOption {
 		c.Broker = broker
 	}
 }
+
+// WithMessageStore configures a universal database MessageStore (e.g. SQLStore, KVStore, FuncMessageStore)
+// for durable chat & stream history persistence and replay. If the provided store also implements
+// MetadataStore and no MetadataStore was set yet, it is automatically attached as well.
+func WithMessageStore(store MessageStore) HubOption {
+	return func(c *HubConfig) {
+		c.MessageStore = store
+		if c.MetadataStore == nil {
+			if ms, ok := store.(MetadataStore); ok {
+				c.MetadataStore = ms
+			}
+		}
+	}
+}
+
+// WithMetadataStore configures a database MetadataStore for persisting and querying uploaded FileMetadata.
+func WithMetadataStore(store MetadataStore) HubOption {
+	return func(c *HubConfig) {
+		c.MetadataStore = store
+	}
+}
+
+// WithStreamConsolidation controls whether incremental MsgStreamToken chunks are consolidated into a
+// single database row upon MsgStreamEnd (default: true).
+func WithStreamConsolidation(consolidate bool) HubOption {
+	return func(c *HubConfig) {
+		c.ConsolidateStreams = consolidate
+	}
+}
+
 
 
 

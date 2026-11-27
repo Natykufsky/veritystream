@@ -215,7 +215,38 @@ func (h *Hub) OnMessage(fn func(msg Message)) {
 	h.historyHooks = append(h.historyHooks, fn)
 }
 
-func (h *Hub) dispatchHistoryHooks(msg Message) {
+func (h *Hub) persistToMessageStore(msg Message, streamAccum map[string]string) {
+	store := h.config.MessageStore
+	if store == nil {
+		return
+	}
+	if msg.Type == MsgPresence || msg.Type == MsgTyping {
+		return
+	}
+	if h.config.ConsolidateStreams && (msg.Type == MsgStreamToken || msg.Type == MsgStreamEnd) {
+		var tp StreamTokenPayload
+		if err := json.Unmarshal(msg.Payload, &tp); err == nil && tp.StreamID != "" {
+			key := msg.RoomID + "\x00" + tp.StreamID
+			acc := streamAccum[key] + tp.Chunk
+			if msg.Type == MsgStreamToken && !tp.Done {
+				streamAccum[key] = acc
+				return
+			}
+			delete(streamAccum, key)
+			tp.Chunk = acc
+			tp.Done = true
+			if merged, err := json.Marshal(tp); err == nil {
+				msg.Payload = merged
+			}
+			msg.Type = MsgStreamEnd
+		}
+	}
+	_ = store.SaveMessage(context.Background(), msg)
+}
+
+func (h *Hub) dispatchHistoryHooks(msg Message, streamAccum map[string]string) {
+	h.persistToMessageStore(msg, streamAccum)
+
 	h.mu.RLock()
 	hooks := append([]func(msg Message){}, h.historyHooks...)
 	h.mu.RUnlock()
@@ -226,15 +257,16 @@ func (h *Hub) dispatchHistoryHooks(msg Message) {
 
 func (h *Hub) runHistoryWorker() {
 	defer h.wg.Done()
+	streamAccum := make(map[string]string)
 	for {
 		select {
 		case msg := <-h.historyQueue:
-			h.dispatchHistoryHooks(msg)
+			h.dispatchHistoryHooks(msg, streamAccum)
 		case <-h.closed:
 			for {
 				select {
 				case msg := <-h.historyQueue:
-					h.dispatchHistoryHooks(msg)
+					h.dispatchHistoryHooks(msg, streamAccum)
 				default:
 					return
 				}
@@ -372,7 +404,7 @@ func (h *Hub) Run(ctx context.Context) {
 					}
 				}
 			}
-			hasHooks := len(h.historyHooks) > 0
+			hasHooks := len(h.historyHooks) > 0 || h.config.MessageStore != nil
 			h.mu.RUnlock()
 
 			if hasHooks {
@@ -556,19 +588,35 @@ func (c *Client) Close() {
 	})
 }
 
-// RoomHistory returns buffered messages for a room since sinceID (or all buffered messages if sinceID is empty).
+// RoomHistory returns buffered messages for a room since sinceID (or all buffered messages if sinceID is empty),
+// automatically falling back to MessageStore if configured and the ring buffer does not have the requested history.
 func (h *Hub) RoomHistory(roomID, sinceID string) []Message {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	rb := h.roomHistory[roomID]
-	if rb == nil {
-		return nil
+	var memSlice []Message
+	if rb != nil {
+		memSlice = rb.sliceSince(sinceID)
 	}
-	return rb.sliceSince(sinceID)
+	h.mu.RUnlock()
+
+	if len(memSlice) > 0 {
+		return memSlice
+	}
+	if h.config.MessageStore != nil {
+		dbMsgs, err := h.config.MessageStore.ListMessages(context.Background(), HistoryQuery{
+			RoomID:  roomID,
+			SinceID: sinceID,
+			Limit:   100,
+		})
+		if err == nil {
+			return dbMsgs
+		}
+	}
+	return nil
 }
 
 func (h *Hub) enqueueReplay(client *Client, r *http.Request) {
-	if h.config.RoomHistorySize <= 0 {
+	if h.config.RoomHistorySize <= 0 && h.config.MessageStore == nil {
 		return
 	}
 	sinceID := r.Header.Get("Last-Event-ID")

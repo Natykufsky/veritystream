@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { VerityStreamClient, createVerityStream } from './index';
-import type { ClientOptions, Message, StreamTokenPayload, FileMetadata } from './types';
+import type { ClientOptions, Message, StreamTokenPayload, FileMetadata, HistoryQueryOptions } from './types';
 
 export interface UseVerityStreamReturn {
   client: VerityStreamClient | null;
@@ -13,6 +13,7 @@ export interface UseVerityStreamReturn {
   publish: <T = unknown>(type: Message['type'], payload: T) => boolean;
   uploadFile: (file: File, onProgress?: (pct: number) => void) => Promise<FileMetadata>;
   deleteFile: (fileId: string) => Promise<void>;
+  fetchHistory: (options?: HistoryQueryOptions) => Promise<Message[]>;
   clearMessages: () => void;
 }
 
@@ -79,6 +80,13 @@ export function useVerityStream(options: ClientOptions): UseVerityStreamReturn {
     return clientRef.current.deleteFile(fileId);
   }, []);
 
+  const fetchHistory = useCallback(async (queryOpts?: HistoryQueryOptions) => {
+    if (!clientRef.current) throw new Error('Client not initialized');
+    const history = await clientRef.current.fetchHistory(queryOpts);
+    setMessages(history);
+    return history;
+  }, []);
+
   const clearMessages = useCallback(() => {
     setMessages([]);
     setActiveTokens({});
@@ -95,6 +103,7 @@ export function useVerityStream(options: ClientOptions): UseVerityStreamReturn {
     publish,
     uploadFile,
     deleteFile,
+    fetchHistory,
     clearMessages
   };
 }

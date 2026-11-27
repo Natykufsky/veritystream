@@ -27,3 +27,7 @@
   - Implemented zero-dependency IPFS Kubo RPC & MFS `StorageBackend` (`storage_ipfs.go`) with MFS chunk staging, content pinning (`/api/v0/add`), streaming (`/api/v0/cat`), unpinning (`/api/v0/pin/rm`), and automatic `CustomMeta["ipfs_cid"]` + `CustomMeta["ipfs_gateway_url"]` enrichment.
   - Updated embedded console (`web/console.html`) with IPFS CID link badge, authenticated room query parameters, and file deletion button.
   - Verified with `TestIPFSStorage_ChunkAssembleDirectAndDelete` in `stream_test.go`.
+- [x] **Phase 8: Universal Database Persistence (`MessageStore`, `MetadataStore`, `SQLStore`, `KVStore`)**
+  - Added `MessageStore`, `MetadataStore`, `FuncMessageStore`, and `KVBackend` (`store.go`), `SQLStore` for PostgreSQL/CockroachDB, MySQL/MariaDB, and SQLite (`store_sql.go`), and `KVStore` for NoSQL/Key-Value stores (`store_kv.go`).
+  - Added stream consolidation (`WithStreamConsolidation`), `hub.HistoryHandler(auth)` (`GET /history`, `DELETE /history`), and `fetchHistory` / `deleteHistory` in `@veritystream/client`.
+  - Verified with `TestHub_KVStoreAndHistoryHandler`, `TestSQLStore_PostgresMySQLAndSQLiteDialects`, and `client/test/client.test.js`.

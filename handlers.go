@@ -2,8 +2,11 @@ package veritystream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 // Identity represents the authenticated client context extracted from an incoming request.
@@ -167,5 +170,96 @@ func (h *Hub) MetricsHandler() http.Handler {
 		fmt.Fprintf(w, "# HELP veritystream_rate_limited_total Total number of inbound client messages rejected by rate limiter.\n")
 		fmt.Fprintf(w, "# TYPE veritystream_rate_limited_total counter\n")
 		fmt.Fprintf(w, "veritystream_rate_limited_total %d\n", stats.RateLimitedTotal)
+	})
+}
+
+// HistoryHandler returns an authenticated http.Handler serving room message history from MessageStore
+// (falling back to the in-memory ring buffer if no MessageStore is configured).
+// Supports GET ?room=<room>&since_id=<id>&before=<RFC3339>&limit=<n> and DELETE ?room=<room>.
+func (h *Hub) HistoryHandler(auth AuthorizerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRoom := r.URL.Query().Get("room")
+		ident, ok := authorizeRequest(auth, r, targetRoom)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if ident.RoomID != "" && targetRoom != "" && ident.RoomID != targetRoom {
+			writeJSONError(w, http.StatusForbidden, "forbidden: room mismatch")
+			return
+		}
+		roomID := ident.RoomID
+		if roomID == "" {
+			roomID = targetRoom
+		}
+		if roomID == "" {
+			writeJSONError(w, http.StatusBadRequest, "room required")
+			return
+		}
+
+		switch r.Method {
+		case http.MethodGet:
+			q := r.URL.Query()
+			limit := 50
+			if lStr := q.Get("limit"); lStr != "" {
+				if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 {
+					if parsed > 500 {
+						parsed = 500
+					}
+					limit = parsed
+				}
+			}
+			var before time.Time
+			if bStr := q.Get("before"); bStr != "" {
+				if t, err := time.Parse(time.RFC3339Nano, bStr); err == nil {
+					before = t
+				}
+			}
+
+			var messages []Message
+			if h.config.MessageStore != nil {
+				var err error
+				messages, err = h.config.MessageStore.ListMessages(r.Context(), HistoryQuery{
+					RoomID:  roomID,
+					SinceID: q.Get("since_id"),
+					Before:  before,
+					Limit:   limit,
+				})
+				if err != nil {
+					writeJSONError(w, http.StatusInternalServerError, "failed to load message history")
+					return
+				}
+			} else {
+				messages = filterAndPaginateMessages(h.RoomHistory(roomID, ""), HistoryQuery{
+					RoomID:  roomID,
+					SinceID: q.Get("since_id"),
+					Before:  before,
+					Limit:   limit,
+				})
+			}
+			if messages == nil {
+				messages = []Message{}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(messages)
+
+		case http.MethodDelete:
+			if h.config.MessageStore != nil {
+				if err := h.config.MessageStore.DeleteRoomHistory(r.Context(), roomID); err != nil {
+					writeJSONError(w, http.StatusInternalServerError, "failed to delete room history")
+					return
+				}
+			}
+			h.mu.Lock()
+			delete(h.roomHistory, roomID)
+			h.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"history_deleted"}`))
+
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
 	})
 }

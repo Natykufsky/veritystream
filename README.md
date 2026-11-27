@@ -12,7 +12,11 @@ Designed to be embedded into any Go backend service across the **Verity ecosyste
   - **WebSockets**: Bi-directional messages, active typing indicators, presence tracking.
   - **Server-Sent Events (SSE)**: HTTP/2-friendly event streaming (`id:` + `event:` + `data:`) for process logs and AI tokens.
 - 🤖 **AI Token & Process Output Streaming**: Dedicated `StreamToken` API tailored for LLM chat responses and command stdout/stderr pipelines.
-- 🔄 **Stream Replay & Reconnect Catch-Up**: Configurable per-room ring buffer (`WithRoomHistorySize`) automatically replays missed messages and tokens via SSE `Last-Event-ID` or WebSocket `?since_id=`.
+- 🔄 **Stream Replay & Universal Database Persistence**:
+  - Configurable per-room ring buffer (`WithRoomHistorySize`) automatically replays missed messages and tokens via SSE `Last-Event-ID` or WebSocket `?since_id=`.
+  - Universal `MessageStore` & `MetadataStore` interfaces (`WithMessageStore`, `WithMetadataStore`, `hub.HistoryHandler(auth)`) with automatic LLM/log token stream consolidation (`WithStreamConsolidation`).
+  - **`SQLStore`**: Built-in `database/sql` adapter supporting **PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB, and SQLite** (`DialectPostgres`, `DialectMySQL`, `DialectSQLite`) with `EnsureSchema(ctx)` auto-DDL.
+  - **`KVStore` & `FuncMessageStore`**: Built-in adapters for any NoSQL / Key-Value / Document store (**Redis, MongoDB, DynamoDB, BadgerDB, BoltDB, Firestore**).
 - 🌐 **Horizontal Multi-Node Scaling (`Broker`)**: Pluggable PubSub `Broker` interface (`WithBroker`, `MemoryBroker` included; extensible to Redis/NATS) with automatic node-ID loop deduplication.
 - 📦 **Chunked File Streaming & 3 Pluggable Storage Backends**:
   - Resumable chunk upload handler (`/chunk` + `/complete`), single-pass upload (`/upload`), HTTP Range streaming (`/download`), and authenticated deletion (`/delete`) with SHA-256 verification.
@@ -33,7 +37,7 @@ Designed to be embedded into any Go backend service across the **Verity ecosyste
 ## Installation
 
 ```bash
-go get github.com/Natykufsky/veritystream@v0.3.0
+go get github.com/Natykufsky/veritystream@v0.4.0
 ```
 
 ---
@@ -163,3 +167,40 @@ Scale horizontally across multiple Go instances by passing any implementation of
 broker := veritystream.NewMemoryBroker() // or Redis/NATS Broker implementation
 hub := veritystream.NewHub(storage, veritystream.WithBroker(broker))
 ```
+
+---
+
+### 6. Universal Database Persistence (SQL & NoSQL)
+
+Persist chat messages, consolidated LLM token streams, and uploaded file metadata into **any SQL or NoSQL database**:
+
+```go
+// Option A: Any SQL Database (PostgreSQL, CockroachDB, MySQL/MariaDB, SQLite) via standard *sql.DB
+sqlStore, err := veritystream.NewSQLStore(veritystream.SQLStoreConfig{
+	DB:      db,                           // your *sql.DB connection pool
+	Dialect: veritystream.DialectPostgres, // DialectPostgres ($1), DialectMySQL (?), or DialectSQLite (?)
+})
+_ = sqlStore.EnsureSchema(ctx)
+
+// Option B: Any Key-Value / Document / NoSQL DB (Redis, BadgerDB, BoltDB, DynamoDB)
+kvStore := veritystream.NewKVStore(myKVBackend, "veritystream")
+
+// Option C: Custom ORM / MongoDB / Firestore callbacks
+customStore := veritystream.FuncMessageStore{
+	SaveFunc: func(ctx context.Context, msg veritystream.Message) error {
+		return mongoColl.InsertOne(ctx, msg)
+	},
+	ListFunc: func(ctx context.Context, q veritystream.HistoryQuery) ([]veritystream.Message, error) {
+		return queryMongoHistory(ctx, q)
+	},
+}
+
+hub := veritystream.NewHub(
+	storage,
+	veritystream.WithMessageStore(sqlStore), // also auto-registers MetadataStore!
+)
+
+// Mount authenticated GET/DELETE /history endpoint
+mux.Handle("/history", hub.HistoryHandler(auth))
+```
+
