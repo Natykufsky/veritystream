@@ -116,7 +116,7 @@ Verify: `go test -run 'TestSupport|TestTicket|TestVerityIAM|TestSQLStore' ./...`
 
 ### Phase 10D — Notifications and channel adapters
 
-New Go module: `/data/development/go/verity-notify` (`github.com/Natykufsky/veritynotify`).
+New Go module: `/data/development/go/verity-notify` (`github.com/Natykufsky/verity-notify`).
 
 - [x] `veritynotify/email` provides SMTP and Zepto transports with no embedded credentials.
 - [x] `veritynotify/webhook` provides HMAC signing/verification and delivery-log patterns. `webhook.Deliverer` signs outbound requests with `VERITYNOTIFY_WEBHOOK_SECRET` (`X-Veritynotify-Signature` / `X-Veritynotify-Timestamp`), accepts only HTTPS endpoints (plus loopback HTTP), rejects redirects, and bounds response reads. Register it on a `notify.Dispatcher` for `notify.ChannelWebhook`; `verity-cloud/internal/supportnotify.Notifier` plus `SupportNotifierWorker` deliver queued webhook rows. VerityStream core gains no outbound HTTP endpoint.

@@ -231,10 +231,10 @@ import (
 
 	"github.com/google/uuid"
 	iam "github.com/Natykufsky/verity-iam"
-	notify "github.com/Natykufsky/veritynotify"
+	notify "github.com/Natykufsky/verity-notify"
 	vsnotify "github.com/Natykufsky/verity-cloud/internal/supportnotify"
-	"github.com/Natykufsky/veritynotify/email"
-	"github.com/Natykufsky/veritynotify/webhook"
+	"github.com/Natykufsky/verity-notify/email"
+	"github.com/Natykufsky/verity-notify/webhook"
 	"github.com/Natykufsky/veritystream"
 	iamadapter "github.com/Natykufsky/veritystream/adapters/verityiam"
 )
