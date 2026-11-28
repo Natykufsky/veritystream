@@ -1,0 +1,569 @@
+openapi: 3.0.3
+info:
+  title: VerityStream Meeting REST API
+  version: 1.0.0
+  description: |
+    Mountable meeting control plane for VerityStream. The host owns authentication,
+    IAM mapping, HTTP mounting, STUN/TURN, and media storage. VerityStream manages
+    tenant-scoped rooms, single-presenter fan-out signalling, moderation, recording
+    metadata, and auditable events. It does not transcode or proxy media.
+servers:
+  - url: /api/v1/meetings
+tags:
+  - name: Rooms
+  - name: Participants
+  - name: Recordings
+  - name: Events
+security:
+  - MeetingSession: []
+paths:
+  /rooms:
+    post:
+      operationId: createMeetingRoom
+      tags: [Rooms]
+      summary: Create a tenant-scoped meeting room
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRoomRequest'
+      responses:
+        '201':
+          description: Created room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      operationId: listMeetingRooms
+      tags: [Rooms]
+      summary: List rooms visible to the caller's tenant
+      parameters:
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Room list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MeetingRoom' }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /rooms/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    get:
+      operationId: getMeetingRoom
+      tags: [Rooms]
+      summary: Get one authorized room
+      responses:
+        '200':
+          description: Room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: endMeetingRoom
+      tags: [Rooms]
+      summary: End an active room
+      responses:
+        '200':
+          description: Ended room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /rooms/{id}/participants:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    get:
+      operationId: listMeetingParticipants
+      tags: [Participants]
+      summary: List participants including left attendees
+      responses:
+        '200':
+          description: Participant list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MeetingParticipant' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/presenter:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      operationId: setMeetingPresenter
+      tags: [Participants]
+      summary: Transfer the single presenter slot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ParticipantRequest' }
+      responses:
+        '200':
+          description: Updated room
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoomEnvelope' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/mute:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      operationId: muteMeetingParticipant
+      tags: [Participants]
+      summary: Mute or unmute a participant (self or moderator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MuteRequest' }
+      responses:
+        '200':
+          description: Updated participant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingParticipant' }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/kick:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      operationId: kickMeetingParticipant
+      tags: [Participants]
+      summary: Remove a participant (moderator only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ParticipantRequest' }
+      responses:
+        '200':
+          description: Removal accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties: { status: { type: string, example: removed } }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/hand:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      operationId: raiseMeetingHand
+      tags: [Participants]
+      summary: Raise or lower a participant's hand
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HandRequest' }
+      responses:
+        '200':
+          description: Updated participant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingParticipant' }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/recordings:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      operationId: startMeetingRecording
+      tags: [Recordings]
+      summary: Start recording metadata
+      responses:
+        '201':
+          description: Recording
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingRecording' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      operationId: listMeetingRecordings
+      tags: [Recordings]
+      summary: List recordings for a room
+      responses:
+        '200':
+          description: Recording list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MeetingRecording' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/recordings/{recordingID}:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+      - $ref: '#/components/parameters/RecordingID'
+    get:
+      operationId: getMeetingRecording
+      tags: [Recordings]
+      summary: Get one recording
+      responses:
+        '200':
+          description: Recording
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingRecording' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/recordings/{recordingID}/stop:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+      - $ref: '#/components/parameters/RecordingID'
+    post:
+      operationId: stopMeetingRecording
+      tags: [Recordings]
+      summary: Stop an active recording
+      responses:
+        '200':
+          description: Stopped recording
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingRecording' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /rooms/{id}/recordings/{recordingID}/segments:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+      - $ref: '#/components/parameters/RecordingID'
+    post:
+      operationId: addMeetingRecordingSegment
+      tags: [Recordings]
+      summary: Register an uploaded media segment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SegmentRequest' }
+      responses:
+        '201':
+          description: Registered segment
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingRecordingSegment' }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      operationId: listMeetingRecordingSegments
+      tags: [Recordings]
+      summary: List playback metadata for a recording
+      responses:
+        '200':
+          description: Segment list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MeetingRecordingSegment' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /rooms/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+    get:
+      operationId: listMeetingEvents
+      tags: [Events]
+      summary: List auditable meeting events
+      responses:
+        '200':
+          description: Event list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MeetingEvent' }
+                  request_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /metrics:
+    get:
+      operationId: getMeetingMetrics
+      tags: [Events]
+      summary: Admin-only meeting counters
+      responses:
+        '200':
+          description: Metrics snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MeetingMetricsSnapshot' }
+                  request_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+components:
+  securitySchemes:
+    MeetingSession:
+      type: http
+      scheme: bearer
+      description: Host-owned IAM session token; VerityStream never issues credentials.
+  parameters:
+    RoomID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, maxLength: 128 }
+    RecordingID:
+      name: recordingID
+      in: path
+      required: true
+      schema: { type: string, maxLength: 128 }
+    Status:
+      name: status
+      in: query
+      schema: { $ref: '#/components/schemas/MeetingRoomStatus' }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 0, maximum: 100 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0 }
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unauthorized:
+      description: Authentication required
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: Policy denied the action
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Conflict:
+      description: Resource changed or lifecycle conflict
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    RateLimited:
+      description: Rate limit exceeded
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  schemas:
+    MeetingRoomStatus:
+      type: string
+      enum: [active, ended]
+    MeetingParticipantRole:
+      type: string
+      enum: [host, presenter, viewer]
+    MeetingRecordingStatus:
+      type: string
+      enum: [recording, stopped]
+    MeetingRoom:
+      type: object
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        name: { type: string }
+        host_id: { type: string }
+        presenter_id: { type: string }
+        status: { $ref: '#/components/schemas/MeetingRoomStatus' }
+        version: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+    MeetingParticipant:
+      type: object
+      properties:
+        id: { type: string }
+        room_id: { type: string }
+        user_id: { type: string }
+        display_name: { type: string }
+        role: { $ref: '#/components/schemas/MeetingParticipantRole' }
+        muted: { type: boolean }
+        hand_raised: { type: boolean }
+        joined_at: { type: string, format: date-time }
+        left_at: { type: string, format: date-time }
+    MeetingRecording:
+      type: object
+      properties:
+        id: { type: string }
+        room_id: { type: string }
+        started_by: { type: string }
+        status: { $ref: '#/components/schemas/MeetingRecordingStatus' }
+        segment_count: { type: integer }
+        started_at: { type: string, format: date-time }
+        stopped_at: { type: string, format: date-time }
+    MeetingRecordingSegment:
+      type: object
+      properties:
+        id: { type: string }
+        recording_id: { type: string }
+        file_id: { type: string }
+        content_type: { type: string }
+        duration_ms: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    MeetingEvent:
+      type: object
+      properties:
+        id: { type: string }
+        room_id: { type: string }
+        actor_id: { type: string }
+        type: { type: string }
+        detail: { type: object }
+        created_at: { type: string, format: date-time }
+    MeetingMetricsSnapshot:
+      type: object
+      properties:
+        rooms_created: { type: integer, format: int64 }
+        rooms_ended: { type: integer, format: int64 }
+        participants_joined: { type: integer, format: int64 }
+        presentations: { type: integer, format: int64 }
+        recordings_started: { type: integer, format: int64 }
+        recordings_stopped: { type: integer, format: int64 }
+        signals_relayed: { type: integer, format: int64 }
+        moderation_actions: { type: integer, format: int64 }
+    CreateRoomRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+    ParticipantRequest:
+      type: object
+      required: [participant_id]
+      additionalProperties: false
+      properties:
+        participant_id: { type: string, maxLength: 128 }
+    MuteRequest:
+      type: object
+      required: [participant_id, muted]
+      additionalProperties: false
+      properties:
+        participant_id: { type: string, maxLength: 128 }
+        muted: { type: boolean }
+    HandRequest:
+      type: object
+      required: [participant_id, raised]
+      additionalProperties: false
+      properties:
+        participant_id: { type: string, maxLength: 128 }
+        raised: { type: boolean }
+    SegmentRequest:
+      type: object
+      required: [file_id, content_type]
+      additionalProperties: false
+      properties:
+        file_id: { type: string, maxLength: 128 }
+        content_type: { type: string, maxLength: 128 }
+        duration_ms: { type: integer, format: int64, minimum: 0 }
+    RoomEnvelope:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/MeetingRoom' }
+        request_id: { type: string }
+    ErrorEnvelope:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+        request_id: { type: string }

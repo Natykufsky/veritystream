@@ -414,3 +414,45 @@ Mount with `mountSupportRoutes(mux, support, hostIAMMiddleware)`; leave `BasePat
 `SupportTicketQuery` supports `q`, tenant/status/priority/assignee/requester filters, `after` (RFC3339Nano), `limit` (0–500, default 50) and `offset` (requires limit). By default `q` is a case-insensitive substring of ID/subject/requester. With `WithSupportSearchBackend(backend)`, `SupportService.List` routes non-empty `q` through the configured `SupportSearchBackend` instead: `SQLSupportTicketStore` uses a parameterized Postgres `websearch_to_tsquery('simple', $n)` over a GIN expression index (MySQL/SQLite keep bounded substring matching), and `MemorySupportTicketStore` uses the same matching as `ListTickets` for tests and small datasets. The service still applies tenant/requester scoping and re-authorizes every returned ticket; without the option, listing behaviour is unchanged. The TypeScript SDK exposes namespaced `createSupportTicket`, `listSupportTickets`, `searchSupportTickets`, `getSupportTicket`, `updateSupportTicket`, `setSupportTicketStatus`, `assignSupportTicket`, `sendSupportReply`, `getSupportMessages`, `getSupportEvents`, `getSupportMetrics`, and attachment methods; mutations accept `ifMatch`. React components are opt-in via `@veritystream/client/support` with `--vs-*` tokens and host `slots`; there is no embedded fixed app. Hosts that want Go-hosted assets can opt into `SupportUIHandler(SupportUIConfig{Assets: ..., BasePath: ..., Entry: ..., Props: ...})`, which serves a minimal HTML shell and the host-built bundle from any `fs.FS` with strict path/extension validation, cache headers, and a restrictive CSP with per-response nonces. It mounts no routes and performs no authentication; apply host IAM middleware to the mount.
 
 Use `veritystream.SupportChatRoom("acme")` (`chat:acme`) for non-ticket chat. Closing a ticket sets `ClosedAt`, reopening clears it. Legacy names (`Ticket`, `TicketStatus`, `TicketStore`, `NewSQLTicketStore`, `TicketAuthorizer`, `PublishTicketEvent`) remain as deprecated aliases and will be removed in the next major version.
+
+---
+
+### 8. Meetings & Screen Sharing (Production)
+
+VerityStream provides the meeting **control plane**: tenant-scoped rooms, a single presenter with viewer fan-out, WebRTC signalling, moderation, recording metadata, and auditable events. It does **not** terminate or transcode media. The browser uses standard WebRTC; hosts supply STUN/TURN and a `StorageBackend` if recordings are enabled. For large audiences, connect an SFU adapter at the host layer rather than opening one peer connection per viewer indefinitely.
+
+- REST contract: [`docs/api/meeting-openapi.yaml`](docs/api/meeting-openapi.yaml)
+- Store: `MeetingStore` with `MemoryMeetingStore` for offline/tests; hosts can supply a SQL implementation using `veritystream_meeting_*` tables.
+- Policy: `MeetingPolicy` / `DefaultMeetingPolicy` reuse `Identity.Metadata["tenant_id"]` and `["role"]`; admin/agent roles and the room host may moderate, record, and manage.
+
+```go
+store := veritystream.NewMemoryMeetingStore()
+metrics := &veritystream.MeetingMetrics{}
+service, err := veritystream.NewMeetingService(store, nil,
+    veritystream.WithMeetingHub(hub), // chat + control events on the same room
+    veritystream.WithMeetingMetrics(metrics),
+)
+if err != nil { return err }
+
+rest, err := veritystream.MeetingHandler(veritystream.MeetingHandlerConfig{
+    Service:          service,
+    IdentityResolver: iamadapter.IdentityResolver(lookupSession),
+    BasePath:         "/api/v1/meetings",
+})
+if err != nil { return err }
+
+signal, err := veritystream.MeetingSignalHandler(veritystream.MeetingSignalConfig{
+    Service:          service,
+    IdentityResolver: iamadapter.IdentityResolver(lookupSession),
+})
+if err != nil { return err }
+
+mux.Handle("/api/v1/meetings/", rest)
+mux.Handle("/api/v1/meetings/signal", signal)
+```
+
+The signalling WebSocket accepts `?room=<id>&name=<display>&presenter=true`; identity comes from the injected resolver, never query parameters. Clients exchange `offer`, `answer`, and `ice` frames targeted by participant ID; core validates frame shape, size, rate, room membership, tenant scope, and single-presenter fan-out before relaying, so viewer-to-viewer media paths are rejected. Only the current presenter may publish `present_start`/`present_stop`. `mute`, `kick`, and `raise_hand` are policy-checked and broadcast as `meeting_event` messages on the Hub, so the same room carries chat and moderation history.
+
+Recordings are metadata plus uploaded segment references: `POST /rooms/{id}/recordings` starts one, clients upload media through the existing `FileServer` / `StorageBackend`, `POST .../segments` registers each file, and `GET .../segments` returns playback metadata. Core never invents a media format or stores credentials. All REST responses use `{data, error, request_id}` with stable `error.code` values and human-readable messages; `GET /metrics` is admin-only.
+
+The TypeScript SDK exposes the same operations through `MeetingClient` (also delegated from `VerityStreamClient`) and `MeetingSignalClient` for validated offer/answer/ICE, presentation, moderation, and recording frames. WebSockets use the same token from the configured provider via the `token` query parameter; terminate TLS and avoid logging stream URLs.

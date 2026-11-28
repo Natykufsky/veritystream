@@ -91,6 +91,11 @@ export interface ClientOptions {
   autoReconnect?: boolean;
   reconnectInterval?: number;
   maxReconnectAttempts?: number;
+  /** REST base path for meeting-scoped methods (defaults to "/api/v1/meetings") */
+  apiBase?: string;
+  /** WebSocket base for meeting signalling (defaults to apiBase) */
+  meetingWsBase?: string;
+  meetingAuthTokenProvider?: MeetingTokenProvider;
 }
 
 export interface HistoryQueryOptions {
@@ -350,3 +355,178 @@ export interface SupportClientOptions {
   /** Stream transport used by subscribeSupportEvents. Defaults to "ws". */
   protocol?: 'ws' | 'sse';
 }
+
+/** Meeting REST API types. Prefixed to avoid collisions with generic chat types. */
+
+export type MeetingRoomStatus = 'active' | 'ended';
+
+export type MeetingParticipantRole = 'host' | 'presenter' | 'viewer';
+
+export type MeetingRecordingStatus = 'recording' | 'stopped';
+
+export interface MeetingRoom {
+  id: string;
+  tenant_id?: string;
+  name: string;
+  host_id: string;
+  presenter_id?: string;
+  status: MeetingRoomStatus;
+  version: number;
+  created_at: string;
+  ended_at?: string;
+}
+
+export interface MeetingParticipant {
+  id: string;
+  room_id: string;
+  user_id: string;
+  display_name: string;
+  role: MeetingParticipantRole;
+  muted: boolean;
+  hand_raised: boolean;
+  joined_at: string;
+  left_at?: string;
+}
+
+export interface MeetingRecording {
+  id: string;
+  room_id: string;
+  started_by: string;
+  status: MeetingRecordingStatus;
+  segment_count: number;
+  started_at: string;
+  stopped_at?: string;
+}
+
+export interface MeetingRecordingSegment {
+  id: string;
+  recording_id: string;
+  file_id: string;
+  content_type: string;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface MeetingEvent {
+  id: string;
+  room_id: string;
+  actor_id: string;
+  type: string;
+  detail?: unknown;
+  created_at: string;
+}
+
+export interface MeetingMetricsSnapshot {
+  rooms_created: number;
+  rooms_ended: number;
+  participants_joined: number;
+  presentations: number;
+  recordings_started: number;
+  recordings_stopped: number;
+  signals_relayed: number;
+  moderation_actions: number;
+}
+
+export type MeetingSignalMessage =
+  | { type: 'offer'; to: string; sdp: string }
+  | { type: 'answer'; to: string; sdp: string }
+  | { type: 'ice'; to: string; candidate: string; sdp_mid?: string; sdp_mline_index?: number }
+  | { type: 'present_start' }
+  | { type: 'present_stop' }
+  | { type: 'mute'; participant_id: string; muted: boolean }
+  | { type: 'kick'; participant_id: string }
+  | { type: 'raise_hand'; participant_id: string; raised: boolean }
+  | { type: 'recording_start' }
+  | { type: 'recording_stop'; recording_id: string }
+  | {
+      type: 'segment';
+      recording_id: string;
+      file_id: string;
+      content_type: string;
+      duration_ms: number;
+    }
+  | { type: 'leave' };
+
+export interface MeetingSignalErrorBody {
+  code: string;
+  message: string;
+}
+
+export interface MeetingSignalEnvelope {
+  type: string;
+  from?: string;
+  to?: string;
+  sdp?: string;
+  candidate?: string;
+  sdp_mid?: string;
+  sdp_mline_index?: number;
+  room?: MeetingRoom;
+  participant?: MeetingParticipant;
+  participants?: MeetingParticipant[];
+  code?: string;
+  message?: string;
+  error?: MeetingSignalErrorBody;
+}
+
+export interface MeetingRoomQuery {
+  tenantId?: string;
+  status?: MeetingRoomStatus;
+  /** 0-100. */
+  limit?: number;
+  offset?: number;
+}
+
+export interface MeetingEventsQuery {
+  /** 0-100. */
+  limit?: number;
+  offset?: number;
+}
+
+export interface MeetingRecordingSegmentInput {
+  fileId: string;
+  contentType: string;
+  durationMs: number;
+}
+
+export interface MeetingApiErrorBody {
+  code: string;
+  message: string;
+}
+
+export interface MeetingApiResponse<T> {
+  data?: T;
+  error?: MeetingApiErrorBody;
+  request_id?: string;
+}
+
+export type MeetingTokenProvider = () => string | undefined | Promise<string | undefined>;
+
+export interface MeetingRequestOptions {
+  /** Forwarded to fetch. */
+  signal?: AbortSignal;
+  /** Sent as Idempotency-Key on mutating requests. */
+  idempotencyKey?: string;
+}
+
+export interface MeetingClientOptions {
+  /** REST base path. Defaults to "/api/v1/meetings". */
+  apiBase?: string;
+  /** WebSocket base for signalling. Defaults to apiBase. */
+  wsBase?: string;
+  authTokenProvider?: MeetingTokenProvider;
+  /** Injectable fetch implementation; defaults to globalThis.fetch. */
+  fetch?: typeof fetch;
+}
+
+export interface MeetingSignalClientOptions {
+  roomId: string;
+  name: string;
+  presenter?: boolean;
+  /** WebSocket base; defaults to apiBase or "/api/v1/meetings". */
+  wsBase?: string;
+  apiBase?: string;
+  authTokenProvider?: MeetingTokenProvider;
+  onError?: (error: Error) => void;
+}
+
+export type MeetingSignalHandler = (envelope: MeetingSignalEnvelope) => void;

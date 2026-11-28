@@ -27,6 +27,8 @@ const (
 	MsgChatMessage MessageType = "chat_message"
 	// MsgTicketEvent represents a ticket lifecycle event (created, assigned, status changed).
 	MsgTicketEvent MessageType = "ticket_event"
+	// MsgMeetingEvent represents a meeting lifecycle, moderation, or recording event.
+	MsgMeetingEvent MessageType = "meeting_event"
 )
 
 // Message is the universal real-time payload flowing through VerityStream.
