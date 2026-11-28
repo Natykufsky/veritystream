@@ -119,7 +119,7 @@ Verify: `go test -run 'TestSupport|TestTicket|TestVerityIAM|TestSQLStore' ./...`
 New Go module: `/data/development/go/verity-notify` (`github.com/Natykufsky/veritynotify`).
 
 - [x] `veritynotify/email` provides SMTP and Zepto transports with no embedded credentials.
-- [x] `veritynotify/webhook` provides HMAC signing/verification and delivery-log patterns. `webhook.Deliverer` signs outbound requests with `VERITYNOTIFY_WEBHOOK_SECRET` (`X-Veritynotify-Signature` / `X-Veritynotify-Timestamp`), accepts only HTTPS endpoints (plus loopback HTTP), rejects redirects, and bounds response reads. Register it on a `notify.Dispatcher` for `notify.ChannelWebhook`; `veritynotify/adapters/veritystream.Notifier` plus `SupportNotifierWorker` deliver queued webhook rows. VerityStream core gains no outbound HTTP endpoint.
+- [x] `veritynotify/webhook` provides HMAC signing/verification and delivery-log patterns. `webhook.Deliverer` signs outbound requests with `VERITYNOTIFY_WEBHOOK_SECRET` (`X-Veritynotify-Signature` / `X-Veritynotify-Timestamp`), accepts only HTTPS endpoints (plus loopback HTTP), rejects redirects, and bounds response reads. Register it on a `notify.Dispatcher` for `notify.ChannelWebhook`; `verity-cloud/internal/supportnotify.Notifier` plus `SupportNotifierWorker` deliver queued webhook rows. VerityStream core gains no outbound HTTP endpoint.
 - [x] `veritynotify/whatsapp` provides BSP transport and inbound signature verification.
 - [x] `veritynotify/sms` defines a provider-only interface; implementations remain in host services.
 - [x] `veritynotify/inapp` defines a `Publisher` interface. A host adapter publishes into a VerityStream `Hub`; the Hub does not implement that interface directly.

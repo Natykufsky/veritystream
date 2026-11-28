@@ -17,7 +17,7 @@ info:
     `request_id` (also sent as `X-Request-ID`) when contacting support.
 
     Outbound webhooks are delivered by `veritynotify/webhook.Deliverer` registered on
-    the dispatcher used by `veritynotify/adapters/veritystream.Notifier` and driven by
+    the dispatcher used by `verity-cloud/internal/supportnotify.Notifier` and driven by
     `SupportNotifierWorker`. VerityStream core exposes no separate outbound webhook
     endpoint; `/webhooks/{channel}` is the inbound route only.
 servers:
@@ -498,7 +498,7 @@ paths:
       summary: Inbound channel webhook
       description: |
         No IAM session is used. The configured `SupportChannelAdapter` verifies the
-        signature before parsing; `veritynotify/adapters/veritystream` uses HMAC-SHA256
+        signature before parsing; `verity-cloud/internal/supportnotify` uses HMAC-SHA256
         with `X-Veritynotify-Signature` and `X-Veritynotify-Timestamp` by default.
         The payload must carry `idempotency_key` (not an HTTP header); replays return
         the cached 202 response when an idempotency store is configured, otherwise the
@@ -951,7 +951,7 @@ components:
     WebhookPayload:
       type: object
       description: |
-        Shape parsed by `veritynotify/adapters/veritystream.InboundAdapter`. Other
+        Shape parsed by `verity-cloud/internal/supportnotify.InboundAdapter`. Other
         `SupportChannelAdapter` implementations may accept a different signed envelope
         but must produce the same transport-neutral `SupportInboundMessage`.
       additionalProperties: false

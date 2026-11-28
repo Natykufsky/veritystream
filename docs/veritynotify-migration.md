@@ -1,6 +1,6 @@
 # veritynotify Migration and Wiring
 
-`veritynotify` is a separate Go module (`github.com/Natykufsky/veritynotify`, source at `/data/development/go/verity-notify`) that owns outbound notification transports and verified inbound webhook parsing. VerityStream core keeps notification **orchestration** (`SupportOutboxStore`, `SupportNotifierWorker`, `SupportChannelAdapter`) and has no IAM, `verity-docs`, or transport-secret dependency.
+`veritynotify` is a separate Go module (`github.com/Natykufsky/veritynotify`, source at `/data/development/go/verity-notify`) that owns outbound notification transports and verified inbound webhook parsing. VerityStream core keeps notification **orchestration** (`SupportOutboxStore`, `SupportNotifierWorker`, `SupportChannelAdapter`) and has no IAM, `verity-docs`, or transport-secret dependency. The bridge that joins the two lives in the host at `verity-cloud/internal/supportnotify` (imported as `vsnotify` below); neither core module depends on the other, so installing one never pulls the other in.
 
 Mailer patterns were extracted from `verity-docs` and webhook/BSP patterns from `verity-csm`. Migrating `verity-docs` itself to import `veritynotify` is a deferred host-side follow-up; no `verity-docs` code or credentials were changed here.
 
@@ -132,7 +132,7 @@ For inbound webhooks, a bad signature returns `401 INVALID_SIGNATURE` with `The 
 
 ## Migration checklist for a host
 
-1. Add `github.com/Natykufsky/veritynotify` and its adapter package; keep VerityStream core free of transport SDKs.
+1. Add `github.com/Natykufsky/veritynotify` and the host-side bridge `verity-cloud/internal/supportnotify`; keep both core modules free of the other's SDKs.
 2. Move provider credentials from host-specific variables into `VERITYNOTIFY_*` names above; load them at startup and fail fast on invalid config.
 3. Register only the channels the host permits; register in-app transports through a host publisher that forwards to a VerityStream `Hub`.
 4. Replace direct mail/webhook calls with outbox enqueues and `SupportNotifierWorker.Run(ctx)`; register `webhook.NewDeliverer` for signed outbound `notify.ChannelWebhook` delivery and keep secrets in `VERITYNOTIFY_WEBHOOK_SECRET`.

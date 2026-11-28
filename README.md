@@ -216,7 +216,7 @@ VerityStream is not a standalone ticketing product. The host owns authentication
 
 #### Mount the REST API (`net/http`)
 
-The example below wires SQL persistence, opt-in full-text ticket search, IAM-derived identity, notifications, SLA, audit, idempotency, rate limiting, attachments, and verified inbound webhooks. `db`, `hub`, and `hostIAMMiddleware` are host-owned. VerityStream core has no IAM or `veritynotify` dependency; both integrations live in adapter packages.
+The example below wires SQL persistence, opt-in full-text ticket search, IAM-derived identity, notifications, SLA, audit, idempotency, rate limiting, attachments, and verified inbound webhooks. `db`, `hub`, and `hostIAMMiddleware` are host-owned. VerityStream core has no IAM or `veritynotify` dependency; IAM mapping lives in `adapters/verityiam`, and the notification bridge lives in the host at `verity-cloud/internal/supportnotify` (shown as `vsnotify` below). Neither core module pulls the other in; only the host imports both.
 
 ```go
 package main
@@ -232,7 +232,7 @@ import (
 	"github.com/google/uuid"
 	iam "github.com/Natykufsky/verity-iam"
 	notify "github.com/Natykufsky/veritynotify"
-	vsnotify "github.com/Natykufsky/veritynotify/adapters/veritystream"
+	vsnotify "github.com/Natykufsky/verity-cloud/internal/supportnotify"
 	"github.com/Natykufsky/veritynotify/email"
 	"github.com/Natykufsky/veritynotify/webhook"
 	"github.com/Natykufsky/veritystream"
@@ -404,7 +404,7 @@ Mount with `mountSupportRoutes(mux, support, hostIAMMiddleware)`; leave `BasePat
 - Ticket mutations accept an optional `If-Match` header containing `SupportTicket.version` (numeric or quoted ETag). A stale version returns `409 CONFLICT`; a malformed header returns `400`. Optional `Idempotency-Key` is scoped per identity and route and replays the cached 2xx response.
 - All JSON API responses use `{data, error, request_id}` and set `X-Request-ID`. Exception: attachment upload delegates to `FileServer`, so it returns raw `FileMetadata` with `X-Request-ID` rather than the support envelope.
 - `error.code` values are stable machine codes for clients to branch on; `error.message` is a human-readable, actionable sentence (for example `Sign in to continue.`, `The requested ticket was not found.`, or `The resource changed since you loaded it. Reload it and try again.`). Adapters can attach their own client-safe text with `WithSupportPublicMessage(err, message)` and read it with `SupportPublicMessage(err)`; internal causes are never serialized. Unconfigured optional services return `503` with `ErrSupportMetricsUnavailable`, `ErrSupportOutboxUnavailable`, `ErrSupportSLAPoliciesUnavailable`, `ErrSupportIdempotencyUnavailable`, or `ErrSupportFileServerUnavailable`.
-- Signed outbound webhooks are delivered by `veritynotify/webhook.Deliverer`, registered on the dispatcher used by `veritynotify/adapters/veritystream.Notifier` and driven by `SupportNotifierWorker`; no separate outbound webhook endpoint is added to VerityStream core. See [`docs/veritynotify-migration.md`](docs/veritynotify-migration.md).
+- Signed outbound webhooks are delivered by `veritynotify/webhook.Deliverer`, registered on the dispatcher used by `verity-cloud/internal/supportnotify.Notifier` and driven by `SupportNotifierWorker`; no separate outbound webhook endpoint is added to VerityStream core. See [`docs/veritynotify-migration.md`](docs/veritynotify-migration.md).
 - `503` also covers replies without a configured `Hub` and attachments without a configured `FileServer`. `404` on `/events` means the ticket was not found; with `WithSupportAuditSink` the memory fallback is disabled and `/events` returns an empty array, so hosts should read audit rows from their sink instead.
 
 #### Domain and SDK essentials

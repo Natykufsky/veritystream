@@ -1,6 +1,6 @@
 # Support Host Integration
 
-VerityStream ships support primitives, not a user system. The host owns login, sessions, HTTP mounting, asset delivery, and transport credentials. Core never imports `verity-iam` or `veritynotify`; integrations live in `adapters/verityiam` and the separate `veritynotify` module.
+VerityStream ships support primitives, not a user system. The host owns login, sessions, HTTP mounting, asset delivery, and transport credentials. Core never imports `verity-iam` or `veritynotify`; IAM mapping lives in `adapters/verityiam`, and the notification bridge lives in the host at `internal/supportnotify`. Neither core module depends on the other; only the host imports both.
 
 ## Identity mapping
 
@@ -69,7 +69,7 @@ Optional handler guards:
 
 ## Signed outbound webhooks
 
-Outbound webhooks are sent by `veritynotify/webhook.Deliverer` on the dispatcher used by `veritynotify/adapters/veritystream.Notifier` and driven by `SupportNotifierWorker`. No new outbound HTTP route is added to VerityStream; the `/webhooks/{channel}` route is inbound only.
+Outbound webhooks are sent by `veritynotify/webhook.Deliverer` on the dispatcher used by `verity-cloud/internal/supportnotify.Notifier` and driven by `SupportNotifierWorker`. No new outbound HTTP route is added to VerityStream; the `/webhooks/{channel}` route is inbound only.
 
 ```go
 webhookCfg, err := webhook.ConfigFromEnv() // VERITYNOTIFY_WEBHOOK_SECRET (>= 16 bytes)
