@@ -1,6 +1,7 @@
 package veritystream
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,6 +32,10 @@ type HubConfig struct {
 	MaxUploadSize int64
 	// AllowedClientMessageTypes restricts which MessageType values clients may send over WebSocket.
 	AllowedClientMessageTypes map[MessageType]bool
+	// ValidateClientPayload inspects and optionally rewrites a client-originated payload before
+	// broadcast. A non-nil error drops the message; a non-nil payload replaces the original.
+	// Defaults to DefaultClientPayloadValidator.
+	ValidateClientPayload func(msgType MessageType, payload json.RawMessage, roomID string) (json.RawMessage, error)
 	// HistoryBufferSize sets the async buffer capacity for OnMessage hooks.
 	HistoryBufferSize int
 	// ChunkCleanupInterval specifies how often abandoned chunk directories are scanned and purged (0 disables).
@@ -97,13 +102,15 @@ func DefaultHubConfig() HubConfig {
 		MaxChunkSize:         32 * 1024 * 1024, // 32MB
 		MaxUploadSize:        64 * 1024 * 1024, // 64MB
 		AllowedClientMessageTypes: map[MessageType]bool{
-			MsgText:   true,
-			MsgTyping: true,
+			MsgText:        true,
+			MsgTyping:      true,
+			MsgChatMessage: true,
 		},
-		HistoryBufferSize:    1024,
-		ChunkCleanupInterval: 0,
-		ChunkMaxAge:          24 * time.Hour,
-		ConsolidateStreams:   true,
+		ValidateClientPayload: DefaultClientPayloadValidator,
+		HistoryBufferSize:     1024,
+		ChunkCleanupInterval:  0,
+		ChunkMaxAge:           24 * time.Hour,
+		ConsolidateStreams:    true,
 	}
 }
 
@@ -332,8 +339,11 @@ func WithStreamConsolidation(consolidate bool) HubOption {
 	}
 }
 
-
-
-
-
-
+// WithClientPayloadValidator installs a validator for client-originated payloads. Returning an
+// error drops the offending message; returning a payload replaces the original. Pass nil to
+// disable validation entirely.
+func WithClientPayloadValidator(validate func(msgType MessageType, payload json.RawMessage, roomID string) (json.RawMessage, error)) HubOption {
+	return func(c *HubConfig) {
+		c.ValidateClientPayload = validate
+	}
+}

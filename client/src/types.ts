@@ -5,7 +5,9 @@ export type MessageType =
   | 'file_share'
   | 'presence'
   | 'typing'
-  | 'system';
+  | 'system'
+  | 'chat_message'
+  | 'ticket_event';
 
 export interface Message<T = unknown> {
   id?: string;
@@ -46,6 +48,32 @@ export interface TypingPayload {
   is_typing: boolean;
 }
 
+export type ChatVisibility = 'public' | 'internal';
+
+export interface ChatMessagePayload {
+  ticket_id?: string;
+  body: string;
+  visibility?: ChatVisibility;
+  attachments?: string[];
+}
+
+export type TicketEventAction =
+  | 'created'
+  | 'updated'
+  | 'assigned'
+  | 'status_changed'
+  | 'closed'
+  | 'reopened'
+  | 'deleted';
+
+export interface TicketEventPayload {
+  ticket_id: string;
+  action: TicketEventAction;
+  from?: string;
+  to?: string;
+  actor_id?: string;
+}
+
 export interface ClientOptions {
   /** WebSocket or HTTP base URL (e.g. "wss://api.example.com" or "https://api.example.com") */
   url: string;
@@ -74,3 +102,251 @@ export interface HistoryQueryOptions {
 export type MessageListener<T = unknown> = (msg: Message<T>) => void;
 export type TokenListener = (token: StreamTokenPayload, fullText: string) => void;
 export type StatusListener = (connected: boolean, status: string) => void;
+
+/** Support REST API types. All names are prefixed to avoid collisions with the generic chat types. */
+
+export type SupportTicketStatus = 'open' | 'pending' | 'resolved' | 'closed';
+
+export type SupportTicketPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+export type SupportTicketAction =
+  | 'created'
+  | 'updated'
+  | 'assigned'
+  | 'status_changed'
+  | 'closed'
+  | 'reopened'
+  | 'deleted'
+  | 'replied'
+  | 'sla_breached'
+  | 'escalated';
+
+export type SupportOutboxStatus = 'pending' | 'sent' | 'failed';
+
+export interface SupportTicket {
+  id: string;
+  room_id: string;
+  tenant_id?: string;
+  subject: string;
+  requester_id: string;
+  assignee_id?: string;
+  status: SupportTicketStatus;
+  priority: SupportTicketPriority;
+  custom_meta?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+  closed_at?: string;
+  sla_policy_id?: string;
+  first_response_due_at?: string;
+  resolution_due_at?: string;
+  first_responded_at?: string;
+  escalation_level: number;
+  breached_at?: string;
+  /** Optimistic concurrency version; sent back as If-Match on mutations. */
+  version: number;
+}
+
+export interface SupportTicketQuery {
+  tenantId?: string;
+  requesterId?: string;
+  assigneeId?: string;
+  status?: SupportTicketStatus;
+  priority?: SupportTicketPriority;
+  q?: string;
+  /** RFC3339 timestamp; only tickets updated strictly after this value are returned. */
+  after?: string;
+  /** 0-500, matching the server page-size cap. */
+  limit?: number;
+  offset?: number;
+}
+
+export interface SupportTicketSearchQuery extends SupportTicketQuery {
+  q: string;
+}
+
+export interface SupportMessagesQuery {
+  sinceId?: string;
+  /** RFC3339 timestamp. */
+  before?: string;
+  /** 0-500. */
+  limit?: number;
+}
+
+export interface SupportOutboxQuery {
+  /** 0-500. */
+  limit?: number;
+}
+
+export interface SupportAuditEvent {
+  id: string;
+  ticket_id: string;
+  tenant_id?: string;
+  action: SupportTicketAction;
+  actor_id?: string;
+  from?: string;
+  to?: string;
+  /** RFC3339 timestamp. */
+  at: string;
+}
+
+export interface SupportSLAPolicy {
+  tenant_id?: string;
+  priority: SupportTicketPriority;
+  /** Go duration string, for example "2h". */
+  first_response_due: string;
+  /** Go duration string, for example "8h". */
+  resolution_due: string;
+  escalation_target_ids?: string[];
+  updated_at: string;
+}
+
+export interface SupportOutboxMessage {
+  id: string;
+  ticket_id?: string;
+  tenant_id?: string;
+  channel: string;
+  recipient: string;
+  template: string;
+  idempotency_key: string;
+  payload?: Record<string, string>;
+  status: SupportOutboxStatus;
+  attempts: number;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SupportMetricsSnapshot {
+  tickets_created: number;
+  tickets_updated: number;
+  tickets_closed: number;
+  replies_published: number;
+  sla_breaches: number;
+  escalations: number;
+  notifications_sent: number;
+  notifications_failed: number;
+  searches: number;
+  search_latency_ns: number;
+}
+
+export interface SupportTicketEventPayload {
+  ticket_id: string;
+  action: SupportTicketAction;
+  from?: string;
+  to?: string;
+  actor_id?: string;
+}
+
+export type SupportChatMessage = Message<ChatMessagePayload>;
+
+export interface SupportChatStreamEvent extends Message<ChatMessagePayload> {
+  type: 'chat_message';
+}
+
+export interface SupportTicketStreamEvent extends Message<SupportTicketEventPayload> {
+  type: 'ticket_event';
+}
+
+export interface SupportPresenceStreamEvent extends Message<PresencePayload> {
+  type: 'presence';
+}
+
+export interface SupportTypingStreamEvent extends Message<TypingPayload> {
+  type: 'typing';
+}
+
+export type SupportStreamEvent =
+  | SupportChatStreamEvent
+  | SupportTicketStreamEvent
+  | SupportPresenceStreamEvent
+  | SupportTypingStreamEvent;
+
+export type SupportEventListener = (event: SupportStreamEvent) => void;
+
+export interface SupportCreateTicketInput {
+  subject: string;
+  tenantId?: string;
+  requesterId?: string;
+  assigneeId?: string;
+  priority?: SupportTicketPriority;
+  customMeta?: Record<string, string>;
+}
+
+export interface SupportUpdateTicketInput {
+  subject?: string;
+  priority?: SupportTicketPriority;
+  assigneeId?: string;
+  customMeta?: Record<string, string>;
+}
+
+export interface SupportStatusInput {
+  status: SupportTicketStatus;
+}
+
+export interface SupportAssignInput {
+  assigneeId: string;
+}
+
+export interface SupportReplyInput {
+  body: string;
+  visibility?: ChatVisibility;
+  attachments?: string[];
+}
+
+export interface SupportSLAPolicyInput {
+  tenantId?: string;
+  priority?: SupportTicketPriority;
+  /** Go duration string, for example "2h". */
+  firstResponseDue: string;
+  /** Go duration string, for example "8h". */
+  resolutionDue: string;
+  escalationTargetIds?: string[];
+}
+
+export interface SupportApiErrorBody {
+  code: string;
+  message: string;
+}
+
+export interface SupportApiResponse<T> {
+  data?: T;
+  error?: SupportApiErrorBody;
+  request_id?: string;
+}
+
+export type SupportTokenProvider = () => string | undefined | Promise<string | undefined>;
+
+export interface SupportRequestOptions {
+  /** Forwarded to fetch; aborts both REST requests and stream subscriptions. */
+  signal?: AbortSignal;
+  /** Sent as Idempotency-Key on mutating requests. */
+  idempotencyKey?: string;
+  /** Expected ticket version, sent as If-Match so stale writes are rejected. */
+  ifMatch?: number;
+}
+
+export interface SupportSubscribeOptions extends SupportRequestOptions {
+  protocol?: 'ws' | 'sse';
+  onError?: (error: Error) => void;
+}
+
+export interface SupportEventSubscription {
+  (): void;
+  unsubscribe(): void;
+  close(): void;
+  ready: Promise<void>;
+}
+
+export interface SupportClientOptions {
+  /** REST base path. Defaults to "/api/v1/support". */
+  apiBase?: string;
+  /** WebSocket base for ticket streams. Defaults to apiBase. */
+  wsBase?: string;
+  /** SSE base for ticket streams. Defaults to apiBase. */
+  sseBase?: string;
+  authTokenProvider?: SupportTokenProvider;
+  /** Injectable fetch implementation; defaults to globalThis.fetch. */
+  fetch?: typeof fetch;
+  /** Stream transport used by subscribeSupportEvents. Defaults to "ws". */
+  protocol?: 'ws' | 'sse';
+}

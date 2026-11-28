@@ -204,3 +204,213 @@ hub := veritystream.NewHub(
 mux.Handle("/history", hub.HistoryHandler(auth))
 ```
 
+---
+
+### 7. Support, Ticketing & Notifications (Production)
+
+VerityStream is not a standalone ticketing product. The host owns authentication, authorization, HTTP mounting, UI delivery, and notification credentials. The library supplies the ticket domain, a mountable REST handler, real-time ticket rooms, opt-in SLA/outbox workers, and an opt-in TypeScript SDK/UI.
+
+- REST contract: [`docs/api/support-openapi.yaml`](docs/api/support-openapi.yaml)
+- Notification transport extraction and env vars: [`docs/veritynotify-migration.md`](docs/veritynotify-migration.md)
+- IAM mapping and UI/CSP notes: [`docs/support-host-integration.md`](docs/support-host-integration.md)
+
+#### Mount the REST API (`net/http`)
+
+The example below wires SQL persistence, opt-in full-text ticket search, IAM-derived identity, notifications, SLA, audit, idempotency, rate limiting, attachments, and verified inbound webhooks. `db`, `hub`, and `hostIAMMiddleware` are host-owned. VerityStream core has no IAM or `veritynotify` dependency; both integrations live in adapter packages.
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	iam "github.com/Natykufsky/verity-iam"
+	notify "github.com/Natykufsky/veritynotify"
+	vsnotify "github.com/Natykufsky/veritynotify/adapters/veritystream"
+	"github.com/Natykufsky/veritynotify/email"
+	"github.com/Natykufsky/veritynotify/webhook"
+	"github.com/Natykufsky/veritystream"
+	iamadapter "github.com/Natykufsky/veritystream/adapters/verityiam"
+)
+
+const supportBasePath = "/api/v1/support"
+
+func mountSupport(ctx context.Context, db *sql.DB, hub *veritystream.Hub) (http.Handler, error) {
+	sqlTickets, err := veritystream.NewSQLSupportTicketStore(veritystream.SQLSupportTicketStoreConfig{
+		DB: db, Dialect: veritystream.DialectPostgres,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := sqlTickets.EnsureSchema(ctx); err != nil {
+		return nil, err
+	}
+
+	// One SQLSupportStore backs audit, SLA policy, and notification outbox tables.
+	supportData, err := veritystream.NewSQLSupportStore(veritystream.SQLSupportStoreConfig{
+		DB: db, Dialect: veritystream.DialectPostgres,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := supportData.EnsureSchema(ctx); err != nil {
+		return nil, err
+	}
+
+	metrics := &veritystream.SupportMetrics{}
+	service, err := veritystream.NewSupportService(sqlTickets, hub, nil,
+		veritystream.WithSupportClock(veritystream.SupportSystemClock{}),
+		veritystream.WithSupportAuditSink(sqlAuditSink{store: supportData}),
+		veritystream.WithSupportSLAPolicies(supportData),
+		veritystream.WithSupportOutbox(supportData),
+		veritystream.WithSupportMetrics(metrics),
+		veritystream.WithSupportSearchBackend(sqlTickets), // opt-in full-text search for q
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Outbound delivery: veritynotify owns transports and credentials.
+	emailCfg, err := email.SMTPConfigFromEnv() // or email.ZeptoConfigFromEnv() + NewZeptoTransport(cfg, nil)
+	if err != nil {
+		return nil, err
+	}
+	emailTransport, err := email.NewSMTPTransport(emailCfg)
+	if err != nil {
+		return nil, err
+	}
+	dispatcher, err := notify.NewDispatcher(notify.DispatcherConfig{})
+	if err != nil {
+		return nil, err
+	}
+	if err := dispatcher.Register(notify.ChannelEmail, emailTransport); err != nil {
+		return nil, err
+	}
+	notifier, err := vsnotify.NewNotifier(dispatcher)
+	if err != nil {
+		return nil, err
+	}
+	notifierWorker, err := veritystream.NewSupportNotifierWorker(veritystream.SupportNotifierWorkerConfig{
+		Store: supportData, Notifier: notifier, Owner: "host-1", Metrics: metrics,
+	})
+	if err != nil {
+		return nil, err
+	}
+	slaWorker, err := veritystream.NewSupportSLAWorker(veritystream.SupportSLAWorkerConfig{
+		Service: service, Interval: time.Minute,
+	})
+	if err != nil {
+		return nil, err
+	}
+	start := func(name string, run func(context.Context) error) {
+		go func() {
+			if err := run(ctx); err != nil {
+				log.Printf("support %s worker: %v", name, err)
+			}
+		}()
+	}
+	start("notifier", notifierWorker.Run)
+	start("sla", slaWorker.Run)
+
+	// Inbound webhook: verify signature before parsing; no IAM session required.
+	verifierCfg, err := webhook.ConfigFromEnv() // VERITYNOTIFY_WEBHOOK_SECRET
+	if err != nil {
+		return nil, err
+	}
+	verifier, err := webhook.NewVerifier(verifierCfg)
+	if err != nil {
+		return nil, err
+	}
+	inbound, err := vsnotify.NewInboundAdapter(vsnotify.InboundAdapterConfig{
+		Channel: notify.ChannelWebhook, Verifier: verifier,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	handler, err := veritystream.SupportHandler(veritystream.SupportHandlerConfig{
+		Service:             service,
+		IdentityResolver:    iamadapter.IdentityResolver(sessionLookup),
+		BasePath:            supportBasePath,
+		MaxRequestBodyBytes: 1 << 20,
+		RateLimiter:         veritystream.NewMemorySupportRateLimiter(300, time.Minute),
+		IdempotencyStore:    veritystream.NewMemorySupportIdempotencyStore(10 * time.Minute),
+		FileServer:          veritystream.NewFileServer(hub),
+		ChannelAdapters: map[string]veritystream.SupportChannelAdapter{
+			"webhook": inbound,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return handler, nil
+}
+
+// SupportHandler skips identity resolution for /webhooks/*, so host IAM must
+// skip those requests too (signature verification is performed by the adapter).
+func mountSupportRoutes(mux *http.ServeMux, support http.Handler, iamMiddleware func(http.Handler) http.Handler) {
+	guarded := iamMiddleware(support)
+	mux.Handle(supportBasePath+"/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, supportBasePath+"/webhooks/") {
+			support.ServeHTTP(w, r)
+			return
+		}
+		guarded.ServeHTTP(w, r)
+	}))
+}
+
+type sqlAuditSink struct{ store *veritystream.SQLSupportStore }
+
+func (s sqlAuditSink) RecordSupportAudit(ctx context.Context, event veritystream.SupportAuditEvent) error {
+	_, err := s.store.AppendSupportAuditEvent(ctx, event)
+	return err
+}
+
+func sessionLookup(ctx context.Context) (iamadapter.Session, bool) {
+	session, ok := iam.SessionFromContext(ctx) // installed by host IAM middleware
+	if !ok {
+		return iamadapter.Session{}, false
+	}
+	tenantID := ""
+	if session.TenantID != uuid.Nil {
+		tenantID = session.TenantID.String()
+	}
+	return iamadapter.Session{
+		UserID:          session.UserID.String(),
+		Email:           session.Email,
+		TenantID:        tenantID,
+		RoleKey:         session.RoleKey,
+		Permissions:     session.Permissions,
+		IsPlatformAdmin: session.IsPlatformAdmin,
+	}, true
+}
+```
+
+Mount with `mountSupportRoutes(mux, support, hostIAMMiddleware)`; leave `BasePath` empty if the framework already strips the prefix. Host IAM must cover all support routes except `POST /webhooks/{channel}`; `SupportHandler` skips identity resolution for webhook paths, but it cannot bypass IAM middleware installed ahead of the mount. With chi/Gin/Fiber, mount the same `http.Handler` as a catch-all under `/api/v1/support` (for example `r.Handle("/api/v1/support/*", h)`, `r.Any("/api/v1/support/*path", gin.WrapH(h))`, or `app.All("/api/v1/support/*", adaptor.HTTPHandler(h))`), applying the same webhook exemption. Do not register on `http.DefaultServeMux` implicitly.
+
+#### Workers and operational notes
+
+- `SupportSLAWorker.Run(ctx)` sweeps immediately then every `Interval`; `Sweep(ctx)` is the single-pass variant. Escalation levels are `1` (first response breach) and `2` (resolution breach/outstanding). Level/version guards and outbox idempotency keys prevent duplicate escalations or notifications.
+- `SupportNotifierWorker.Run(ctx)` leases outbox rows, dispatches via `veritynotify`, requeues with exponential backoff (max 1h), and marks rows `sent`/`failed`; `DeliverPending(ctx)` is the single-pass variant. `MaxAttempts` defaults to 5 (max 10).
+- `GET /metrics` is admin-only and returns a `SupportMetricsSnapshot` (`tickets_created`, `tickets_updated`, `tickets_closed`, `replies_published`, `sla_breaches`, `escalations`, `notifications_sent`, `notifications_failed`, `searches`, `search_latency_ns`). It returns `503` when metrics were not enabled via `WithSupportMetrics` on the service used by the handler.
+- `GET /notifications/outbox` is admin-only and reads the configured `SupportOutboxStore`; it returns `503` without `WithSupportOutbox`. `GET /sla/policies` is agent/admin and `POST /sla/policies` is admin-only; both return `503` without `WithSupportSLAPolicies`.
+- `POST /webhooks/{channel}` uses the configured `SupportChannelAdapter` for HMAC/signature verification and parses the idempotency key from the JSON payload (`ticket_id`, `sender_id`, `body`, `idempotency_key`, optional `tenant_id`/`metadata`). Invalid signatures return `401`, unknown channels `404`, cross-tenant payloads `403`, invalid payloads `422`, rate-limited requests `429`. If a key is present but no `IdempotencyStore` is configured, the handler returns `503`.
+- Ticket mutations accept an optional `If-Match` header containing `SupportTicket.version` (numeric or quoted ETag). A stale version returns `409 CONFLICT`; a malformed header returns `400`. Optional `Idempotency-Key` is scoped per identity and route and replays the cached 2xx response.
+- All JSON API responses use `{data, error, request_id}` and set `X-Request-ID`. Exception: attachment upload delegates to `FileServer`, so it returns raw `FileMetadata` with `X-Request-ID` rather than the support envelope.
+- `error.code` values are stable machine codes for clients to branch on; `error.message` is a human-readable, actionable sentence (for example `Sign in to continue.`, `The requested ticket was not found.`, or `The resource changed since you loaded it. Reload it and try again.`). Adapters can attach their own client-safe text with `WithSupportPublicMessage(err, message)` and read it with `SupportPublicMessage(err)`; internal causes are never serialized. Unconfigured optional services return `503` with `ErrSupportMetricsUnavailable`, `ErrSupportOutboxUnavailable`, `ErrSupportSLAPoliciesUnavailable`, `ErrSupportIdempotencyUnavailable`, or `ErrSupportFileServerUnavailable`.
+- Signed outbound webhooks are delivered by `veritynotify/webhook.Deliverer`, registered on the dispatcher used by `veritynotify/adapters/veritystream.Notifier` and driven by `SupportNotifierWorker`; no separate outbound webhook endpoint is added to VerityStream core. See [`docs/veritynotify-migration.md`](docs/veritynotify-migration.md).
+- `503` also covers replies without a configured `Hub` and attachments without a configured `FileServer`. `404` on `/events` means the ticket was not found; with `WithSupportAuditSink` the memory fallback is disabled and `/events` returns an empty array, so hosts should read audit rows from their sink instead.
+
+#### Domain and SDK essentials
+
+`SupportService` persists first, then publishes `ticket_event` messages to the derived room (`ticket:<id>`). `TenantID`, `RequesterID`, `RoomID`, and `CreatedAt` are immutable; `version` increments on every update. Status transitions are `open ↔ pending`, `open/pending → resolved/closed`, `resolved → closed/open`, `closed → open`. `DefaultSupportPolicy` applies tenant isolation (admins cross tenants, agents match tenant, customers own tickets), and internal notes are server-gated to agents/admins and filtered from customer message reads. Wire `SupportTicketAuthorizer(hostAuth, tickets, nil, SupportActionRead)` on `/ws` and `/sse` for ticket rooms; client payloads are validated by `WithClientPayloadValidator(veritystream.DefaultClientPayloadValidator)`.
+
+`SupportTicketQuery` supports `q`, tenant/status/priority/assignee/requester filters, `after` (RFC3339Nano), `limit` (0–500, default 50) and `offset` (requires limit). By default `q` is a case-insensitive substring of ID/subject/requester. With `WithSupportSearchBackend(backend)`, `SupportService.List` routes non-empty `q` through the configured `SupportSearchBackend` instead: `SQLSupportTicketStore` uses a parameterized Postgres `websearch_to_tsquery('simple', $n)` over a GIN expression index (MySQL/SQLite keep bounded substring matching), and `MemorySupportTicketStore` uses the same matching as `ListTickets` for tests and small datasets. The service still applies tenant/requester scoping and re-authorizes every returned ticket; without the option, listing behaviour is unchanged. The TypeScript SDK exposes namespaced `createSupportTicket`, `listSupportTickets`, `searchSupportTickets`, `getSupportTicket`, `updateSupportTicket`, `setSupportTicketStatus`, `assignSupportTicket`, `sendSupportReply`, `getSupportMessages`, `getSupportEvents`, `getSupportMetrics`, and attachment methods; mutations accept `ifMatch`. React components are opt-in via `@veritystream/client/support` with `--vs-*` tokens and host `slots`; there is no embedded fixed app or Go UI handler.
+
+Use `veritystream.SupportChatRoom("acme")` (`chat:acme`) for non-ticket chat. Closing a ticket sets `ClosedAt`, reopening clears it. Legacy names (`Ticket`, `TicketStatus`, `TicketStore`, `NewSQLTicketStore`, `TicketAuthorizer`, `PublishTicketEvent`) remain as deprecated aliases and will be removed in the next major version.

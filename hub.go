@@ -802,7 +802,7 @@ func (c *Client) wsWritePump() {
 
 func (h *Hub) isClientMessageTypeAllowed(t MessageType) bool {
 	if h.config.AllowedClientMessageTypes == nil {
-		return t == MsgText || t == MsgTyping
+		return t == MsgText || t == MsgTyping || t == MsgChatMessage
 	}
 	return h.config.AllowedClientMessageTypes[t]
 }
@@ -830,6 +830,19 @@ func (c *Client) wsReadPump() {
 		}
 		if !c.hub.isClientMessageTypeAllowed(incoming.Type) {
 			continue
+		}
+		if validate := c.hub.config.ValidateClientPayload; validate != nil {
+			normalized, err := validate(incoming.Type, incoming.Payload, c.RoomID)
+			if err != nil {
+				c.hub.messagesDroppedTotal.Add(1)
+				if c.hub.config.OnDrop != nil {
+					c.hub.config.OnDrop(c, incoming)
+				}
+				continue
+			}
+			if normalized != nil {
+				incoming.Payload = normalized
+			}
 		}
 		if !c.limiter.allow() {
 			c.hub.rateLimitedTotal.Add(1)

@@ -77,11 +77,15 @@ func NewSQLStore(cfg SQLStoreConfig) (*SQLStore, error) {
 	}, nil
 }
 
-func (s *SQLStore) placeholder(index int) string {
-	if s.dialect == DialectPostgres {
+func sqlPlaceholder(dialect SQLDialect, index int) string {
+	if dialect == DialectPostgres {
 		return fmt.Sprintf("$%d", index)
 	}
 	return "?"
+}
+
+func (s *SQLStore) placeholder(index int) string {
+	return sqlPlaceholder(s.dialect, index)
 }
 
 // EnsureSchema creates the messages and files tables and indexes if they do not exist.

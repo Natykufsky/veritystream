@@ -1,0 +1,1138 @@
+openapi: 3.0.3
+info:
+  title: VerityStream Support REST API
+  version: '1.0.0'
+  description: |
+    Mountable support API exposed by `veritystream.SupportHandler`. The host owns
+    IAM authentication and mounts the handler at a chosen prefix; the recommended
+    prefix is `/api/v1/support`. Identity is supplied by `SupportIdentityResolver`
+    (default: identity attached to the request context by host middleware).
+    Anonymous identities, resolver errors, and a missing `ClientID` are rejected.
+    All JSON responses carry `request_id` and the `X-Request-ID` header.
+
+    `error.code` is a stable machine code intended for client branching. `error.message`
+    is a human-readable, actionable sentence and never contains stack traces, raw
+    database errors, or internal identifiers; adapters can attach client-safe text with
+    `WithSupportPublicMessage` / read it with `SupportPublicMessage`. Include
+    `request_id` (also sent as `X-Request-ID`) when contacting support.
+
+    Outbound webhooks are delivered by `veritynotify/webhook.Deliverer` registered on
+    the dispatcher used by `veritynotify/adapters/veritystream.Notifier` and driven by
+    `SupportNotifierWorker`. VerityStream core exposes no separate outbound webhook
+    endpoint; `/webhooks/{channel}` is the inbound route only.
+servers:
+  - url: /api/v1/support
+    description: Recommended host mount path. Use a different URL only if the host mounts elsewhere.
+tags:
+  - name: Tickets
+  - name: Conversation
+  - name: SLA
+  - name: Notifications
+  - name: Webhooks
+security:
+  - SupportSession: []
+paths:
+  /tickets:
+    post:
+      tags: [Tickets]
+      operationId: createSupportTicket
+      summary: Create a ticket
+      description: |
+        Tenant and requester are derived from the authenticated identity. Agent/admin
+        callers may supply `tenant_id`, but agents may not cross tenants. `room_id` and
+        SLA fields are service-owned and cannot be supplied.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTicketRequest'
+      responses:
+        '201':
+          description: Ticket created. A replay with the same idempotency key returns the cached 201.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Tickets]
+      operationId: listSupportTickets
+      summary: List tickets visible to the caller
+      description: |
+        Results are tenant-scoped; customers see only their own tickets and admins may
+        cross tenants. Without a configured search backend, `q` is a case-insensitive
+        substring match on ticket ID, subject, or requester ID (not a full-text index).
+        The configured `SupportSearchBackend` is used only by `/tickets/search`, never
+        by this listing route.
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Priority'
+        - $ref: '#/components/parameters/TenantID'
+        - $ref: '#/components/parameters/RequesterID'
+        - $ref: '#/components/parameters/AssigneeID'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Ticket array (possibly empty).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketListEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/search:
+    get:
+      tags: [Tickets]
+      operationId: searchSupportTickets
+      summary: Search tickets
+      description: |
+        Same filters and visibility rules as `GET /tickets`; `q` is required. Records
+        search count and latency when metrics are enabled.
+
+        When the service has a `SupportSearchBackend` (via `WithSupportSearchBackend`),
+        a non-empty `q` is handled by that backend instead of the store's substring
+        listing. `SQLSupportTicketStore` uses a parameterized Postgres
+        `to_tsvector('simple', ...) @@ websearch_to_tsquery('simple', $n)` predicate
+        backed by a GIN expression index created by `EnsureSchema`; MySQL and SQLite
+        keep bounded substring matching. `MemorySupportTicketStore` implements the
+        backend with its normal matching for tests and small datasets. The service
+        still applies tenant/requester scoping and re-authorizes every returned ticket;
+        without the option, listing behaviour is unchanged.
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Priority'
+        - $ref: '#/components/parameters/TenantID'
+        - $ref: '#/components/parameters/RequesterID'
+        - $ref: '#/components/parameters/AssigneeID'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Matching tickets.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketListEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TicketID'
+    get:
+      tags: [Tickets]
+      operationId: getSupportTicket
+      summary: Get a ticket by ID
+      responses:
+        '200':
+          description: Ticket detail.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Tickets]
+      operationId: updateSupportTicket
+      summary: Update subject, priority, assignee, or custom meta
+      description: Tenant, requester, room, creation time, status, and SLA fields are not editable here.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTicketRequest'
+      responses:
+        '200':
+          description: Updated ticket with incremented `version`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Tickets]
+      operationId: deleteSupportTicket
+      summary: Delete a ticket
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Ticket deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusAckEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/status:
+    post:
+      tags: [Tickets]
+      operationId: setSupportTicketStatus
+      summary: Transition ticket status
+      description: |
+        Allowed transitions: `open` to `pending`, `resolved`, or `closed`; `pending` to
+        `open`, `resolved`, or `closed`; `resolved` to `closed` or `open`; `closed` to
+        `open`. Disallowed transitions return `409 INVALID_TRANSITION`.
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusRequest'
+      responses:
+        '200':
+          description: Ticket with new status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/assign:
+    post:
+      tags: [Tickets]
+      operationId: assignSupportTicket
+      summary: Assign or reassign a ticket
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignRequest'
+      responses:
+        '200':
+          description: Ticket with updated assignee.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/replies:
+    post:
+      tags: [Conversation]
+      operationId: sendSupportReply
+      summary: Publish a public reply or agent internal note
+      description: |
+        `visibility: internal` is rejected for customers and bots. A public first reply
+        records `first_responded_at` for SLA. Delivery is asynchronous via Hub rooms.
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplyRequest'
+      responses:
+        '202':
+          description: Reply accepted for delivery.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusAckEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/HubUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/messages:
+    get:
+      tags: [Conversation]
+      operationId: getSupportMessages
+      summary: Read ticket room history
+      description: Internal notes are omitted for customers and bots. Uses the Hub message store or in-memory ring buffer.
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+        - name: since_id
+          in: query
+          description: Return messages after this message ID (ring-buffer replay).
+          schema: { type: string }
+        - name: before
+          in: query
+          description: RFC3339 timestamp; return messages created before it.
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Visible chat messages.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageListEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/events:
+    get:
+      tags: [Tickets]
+      operationId: getSupportEvents
+      summary: Read in-memory audit events for a ticket
+      description: |
+        Reads `SupportService.AuditOutbox()`. When the service uses `WithSupportAuditSink`,
+        the memory fallback is disabled and the response is an empty array; read the
+        host audit store directly for durable history.
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+      responses:
+        '200':
+          description: Audit events in insertion order (possibly empty).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditEventListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /tickets/{id}/attachments:
+    post:
+      tags: [Conversation]
+      operationId: uploadSupportAttachment
+      summary: Upload a file into the ticket room
+      description: |
+        Delegates to `FileServer.handleDirectUpload` after `SupportActionReply` is
+        authorized. Multipart form field `file` is required; the room is forced to the
+        ticket room and any caller-supplied `room` query parameter is ignored. The 201
+        response is raw `FileMetadata`, not the support envelope. The `X-Request-ID`
+        header is still set.
+      parameters:
+        - $ref: '#/components/parameters/TicketID'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Stored file metadata.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413':
+          description: Upload exceeds the configured maximum size.
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/FileServerUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /sla/policies:
+    get:
+      tags: [SLA]
+      operationId: listSupportSLAPolicies
+      summary: List SLA policies for the caller's tenant
+      description: Agent or admin only. Admins may list across tenants; agents require tenant metadata.
+      responses:
+        '200':
+          description: SLA policies ordered by tenant and priority.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SLAPolicyListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/SLAUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [SLA]
+      operationId: upsertSupportSLAPolicy
+      summary: Upsert an SLA policy by tenant and priority
+      description: Admin only. Durations are Go duration strings (for example `1h`, `30m`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SLAPolicyRequest'
+      responses:
+        '200':
+          description: Stored policy with `updated_at`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SLAPolicyEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/SLAUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /notifications/outbox:
+    get:
+      tags: [Notifications]
+      operationId: listSupportOutbox
+      summary: Inspect notification outbox state
+      description: Admin only. Scoped to the admin's tenant; admins without tenant metadata see all rows.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Outbox messages, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxListEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/OutboxUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /metrics:
+    get:
+      tags: [Notifications]
+      operationId: getSupportMetrics
+      summary: Support metrics snapshot
+      description: Admin only. Returns `503 METRICS_UNAVAILABLE` unless the service used by the handler has `WithSupportMetrics`.
+      responses:
+        '200':
+          description: Point-in-time counters; `search_latency_ns` is cumulative nanoseconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/MetricsUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /webhooks/{channel}:
+    parameters:
+      - $ref: '#/components/parameters/WebhookChannel'
+    post:
+      tags: [Webhooks]
+      operationId: receiveSupportWebhook
+      security:
+        - WebhookSignature: []
+      summary: Inbound channel webhook
+      description: |
+        No IAM session is used. The configured `SupportChannelAdapter` verifies the
+        signature before parsing; `veritynotify/adapters/veritystream` uses HMAC-SHA256
+        with `X-Veritynotify-Signature` and `X-Veritynotify-Timestamp` by default.
+        The payload must carry `idempotency_key` (not an HTTP header); replays return
+        the cached 202 response when an idempotency store is configured, otherwise the
+        request is rejected with `503 IDEMPOTENCY_UNAVAILABLE`. A bad signature returns
+        `401 INVALID_SIGNATURE`; an invalid payload returns `422 VALIDATION_ERROR`. The
+        veritynotify inbound adapter attaches public messages for both cases, so no
+        verification or parsing detail is exposed to the caller.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookPayload'
+      responses:
+        '202':
+          description: Verified message published as a public ticket reply.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusAckEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/InvalidSignature' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/IdempotencyUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+components:
+  securitySchemes:
+    SupportSession:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        Bearer token validated by host IAM middleware. `SupportIdentityResolver` must
+        return a non-anonymous identity with `ClientID`; role and tenant come from
+        `Identity.Metadata` (`role`, `tenant_id`, `user_id`).
+    WebhookSignature:
+      type: apiKey
+      in: header
+      name: X-Veritynotify-Signature
+      description: Adapter-specific signature header; veritynotify's default is shown here.
+  headers:
+    XRequestID:
+      description: Correlation ID echoed from `X-Request-ID` or generated by the handler.
+      schema: { type: string }
+  parameters:
+    TicketID:
+      name: id
+      in: path
+      required: true
+      description: Ticket ID `[A-Za-z0-9_-]`, at most 128 characters.
+      schema: { type: string, maxLength: 128 }
+    Q:
+      name: q
+      in: query
+      description: |
+        Search term. With no configured search backend this is a case-insensitive
+        substring match on ticket ID, subject, or requester ID; with a configured
+        `SupportSearchBackend` the backend defines matching semantics. Required for
+        `/tickets/search`.
+      schema: { type: string, maxLength: 256 }
+    Status:
+      name: status
+      in: query
+      description: Ticket status filter.
+      schema:
+        $ref: '#/components/schemas/SupportTicketStatus'
+    Priority:
+      name: priority
+      in: query
+      description: Ticket priority filter.
+      schema:
+        $ref: '#/components/schemas/SupportTicketPriority'
+    TenantID:
+      name: tenant_id
+      in: query
+      description: Tenant filter; tenant-scoping still applies server-side.
+      schema: { type: string, maxLength: 128 }
+    RequesterID:
+      name: requester_id
+      in: query
+      schema: { type: string, maxLength: 128 }
+    AssigneeID:
+      name: assignee_id
+      in: query
+      schema: { type: string, maxLength: 128 }
+    After:
+      name: after
+      in: query
+      description: Return tickets updated strictly after this RFC3339Nano timestamp.
+      schema: { type: string, format: date-time }
+    Limit:
+      name: limit
+      in: query
+      description: Page size, 0–500 (default 50). `offset` requires `limit`.
+      schema: { type: integer, minimum: 0, maximum: 500, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      description: Number of matches to skip. Requires `limit`.
+      schema: { type: integer, minimum: 0, default: 0 }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: |
+        Numeric or quoted version of `SupportTicket.version` (a `W/` prefix is accepted),
+        for example `7` or `"7"`. A stale version returns `409 CONFLICT`; malformed values
+        return `400`.
+      schema: { type: string, example: '"7"' }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional retry key `[A-Za-z0-9_-]`, at most 128 characters, scoped by identity
+        and route. Only successful 2xx responses are cached. Requires an
+        `IdempotencyStore`; otherwise its use returns `503`.
+      schema: { type: string, maxLength: 128 }
+    WebhookChannel:
+      name: channel
+      in: path
+      required: true
+      description: Adapter key registered in `SupportHandlerConfig.ChannelAdapters` (case-insensitive).
+      schema: { type: string, maxLength: 128 }
+  responses:
+    BadRequest:
+      description: Invalid JSON, query parameter, `If-Match`, or idempotency key.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: INVALID_REQUEST
+              message: The request body must be a single valid JSON object with known fields.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    Unauthorized:
+      description: Missing, anonymous, or invalid identity; resolver error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: Sign in to continue.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    InvalidSignature:
+      description: Webhook signature verification failed (`INVALID_SIGNATURE`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: INVALID_SIGNATURE
+              message: The webhook signature is invalid or missing. Verify the channel secret and timestamp.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    Forbidden:
+      description: Role, tenant, or IDOR check failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: FORBIDDEN
+              message: You do not have permission to perform this action.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    NotFound:
+      description: Ticket, policy, route, or webhook channel not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: NOT_FOUND
+              message: The requested ticket was not found.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    Conflict:
+      description: Stale `If-Match` version, duplicate key, or invalid status transition.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: CONFLICT
+              message: The resource changed since you loaded it. Reload it and try again.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    UnprocessableEntity:
+      description: Field validation failed (enum, bounds, required field, strict schema).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: The status is not supported. Use open, pending, resolved, or closed.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    TooManyRequests:
+      description: Token-bucket rate limit exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: RATE_LIMITED
+              message: Too many requests. Slow down and retry shortly.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    IdempotencyUnavailable:
+      description: Idempotency key supplied but no `SupportIdempotencyStore` configured.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: IDEMPOTENCY_UNAVAILABLE
+              message: Idempotency storage is not configured. Configure it before accepting webhooks.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    HubUnavailable:
+      description: Reply requires a Hub; also covers failed SLA persistence on first response.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: HUB_UNAVAILABLE
+              message: Real-time delivery is not configured. Retry later or contact support.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    FileServerUnavailable:
+      description: Attachment route available only when `FileServer` is configured.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: FILE_SERVER_UNAVAILABLE
+              message: Attachment uploads are not configured for this deployment.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    SLAUnavailable:
+      description: SLA policy store not configured on the support service.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: SLA_UNAVAILABLE
+              message: SLA policies are not configured for this deployment.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    OutboxUnavailable:
+      description: Notification outbox store not configured on the support service.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: OUTBOX_UNAVAILABLE
+              message: The notification outbox is not configured for this deployment.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    MetricsUnavailable:
+      description: Support metrics not configured on the service used by the handler.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: METRICS_UNAVAILABLE
+              message: Metrics are not enabled for this deployment.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+    InternalError:
+      description: Unexpected server error; no stack trace or raw database error is returned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/APIErrorEnvelope'
+          example:
+            error:
+              code: INTERNAL_ERROR
+              message: Something went wrong. Include the request ID when contacting support.
+            request_id: 7f1c1e5a-0d83-4b2a-9e17-3c6d0f2a4b11
+  schemas:
+    SupportTicketStatus:
+      type: string
+      enum: [open, pending, resolved, closed]
+    SupportTicketPriority:
+      type: string
+      enum: [low, normal, high, urgent]
+    SupportTicket:
+      type: object
+      description: Ticket record. Tenant, requester, room, and creation time are immutable after creation.
+      required: [id, room_id, subject, requester_id, status, priority, created_at, updated_at, escalation_level, version]
+      properties:
+        id: { type: string, maxLength: 128 }
+        room_id: { type: string, description: 'Derived from ID: `ticket:<id>`.' }
+        tenant_id: { type: string, maxLength: 128 }
+        subject: { type: string, maxLength: 512 }
+        requester_id: { type: string, maxLength: 128 }
+        assignee_id: { type: string, maxLength: 128 }
+        status:
+          $ref: '#/components/schemas/SupportTicketStatus'
+        priority:
+          $ref: '#/components/schemas/SupportTicketPriority'
+        custom_meta:
+          type: object
+          additionalProperties: { type: string, maxLength: 512 }
+          maxProperties: 32
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+        sla_policy_id: { type: string, maxLength: 128 }
+        first_response_due_at: { type: string, format: date-time }
+        resolution_due_at: { type: string, format: date-time }
+        first_responded_at: { type: string, format: date-time }
+        escalation_level: { type: integer, minimum: 0, description: '0, 1 (first response breach), or 2 (resolution breach/escalation).' }
+        breached_at: { type: string, format: date-time }
+        version: { type: integer, format: int64, minimum: 1, description: 'Optimistic concurrency version used by If-Match.' }
+    CreateTicketRequest:
+      type: object
+      required: [subject]
+      additionalProperties: false
+      properties:
+        subject: { type: string, minLength: 1, maxLength: 512 }
+        tenant_id: { type: string, maxLength: 128, description: 'Agent/admin only; forced to the caller tenant for customers and agents.' }
+        requester_id: { type: string, maxLength: 128, description: 'Customers are forced to their own ID.' }
+        assignee_id: { type: string, maxLength: 128 }
+        priority: { $ref: '#/components/schemas/SupportTicketPriority' }
+        custom_meta:
+          type: object
+          additionalProperties: { type: string, maxLength: 512 }
+          maxProperties: 32
+    UpdateTicketRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        subject: { type: string, minLength: 1, maxLength: 512 }
+        priority: { $ref: '#/components/schemas/SupportTicketPriority' }
+        assignee_id: { type: string, maxLength: 128, description: 'Empty string clears the assignee.' }
+        custom_meta:
+          type: object
+          additionalProperties: { type: string, maxLength: 512 }
+          maxProperties: 32
+    StatusRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { $ref: '#/components/schemas/SupportTicketStatus' }
+    AssignRequest:
+      type: object
+      additionalProperties: false
+      required: [assignee_id]
+      properties:
+        assignee_id: { type: string, maxLength: 128, description: 'Empty string clears the assignee.' }
+    ReplyRequest:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 8192, description: 'Body length is counted in Unicode runes.' }
+        visibility: { type: string, enum: [public, internal], default: public, description: '`internal` requires agent/admin role.' }
+        attachments:
+          type: array
+          maxItems: 16
+          items: { type: string, maxLength: 2048 }
+    SupportSLAPolicy:
+      type: object
+      required: [priority, first_response_due, resolution_due, updated_at]
+      properties:
+        tenant_id: { type: string, maxLength: 128 }
+        priority: { $ref: '#/components/schemas/SupportTicketPriority' }
+        first_response_due: { type: integer, format: int64, description: 'Go duration in nanoseconds.' }
+        resolution_due: { type: integer, format: int64, description: 'Go duration in nanoseconds.' }
+        escalation_target_ids:
+          type: array
+          items: { type: string, maxLength: 128 }
+        updated_at: { type: string, format: date-time }
+    SLAPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [first_response_due, resolution_due]
+      properties:
+        tenant_id: { type: string, maxLength: 128 }
+        priority: { $ref: '#/components/schemas/SupportTicketPriority' }
+        first_response_due: { type: string, example: 1h, description: 'Positive Go duration string.' }
+        resolution_due: { type: string, example: 4h, description: 'Positive Go duration string, at least first_response_due.' }
+        escalation_target_ids:
+          type: array
+          items: { type: string, maxLength: 128 }
+    SupportOutboxMessage:
+      type: object
+      required: [id, channel, recipient, template, idempotency_key, status, attempts, created_at, updated_at]
+      properties:
+        id: { type: string, maxLength: 128 }
+        ticket_id: { type: string, maxLength: 128 }
+        tenant_id: { type: string, maxLength: 128 }
+        channel: { type: string, enum: [email, sms, webhook, whatsapp, inapp] }
+        recipient: { type: string, maxLength: 320 }
+        template: { type: string, maxLength: 128 }
+        idempotency_key: { type: string, maxLength: 128 }
+        payload: { type: object, additionalProperties: { type: string } }
+        status: { type: string, enum: [pending, sent, failed] }
+        attempts: { type: integer, minimum: 0 }
+        last_error: { type: string }
+        lease_owner: { type: string }
+        lease_until: { type: string, format: date-time }
+        delivery_log: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SupportAuditEvent:
+      type: object
+      required: [id, ticket_id, action, at]
+      properties:
+        id: { type: string, maxLength: 128 }
+        ticket_id: { type: string, maxLength: 128 }
+        tenant_id: { type: string, maxLength: 128 }
+        action:
+          type: string
+          enum: [created, updated, assigned, status_changed, closed, reopened, deleted, replied, sla_breached, escalated]
+        actor_id: { type: string, maxLength: 128 }
+        from: { type: string, description: 'Previous status, assignee, or visibility.' }
+        to: { type: string, description: 'New status or assignee.' }
+        at: { type: string, format: date-time }
+    SupportMetricsSnapshot:
+      type: object
+      required: [tickets_created, tickets_updated, tickets_closed, replies_published, sla_breaches, escalations, notifications_sent, notifications_failed, searches, search_latency_ns]
+      properties:
+        tickets_created: { type: integer, format: int64 }
+        tickets_updated: { type: integer, format: int64 }
+        tickets_closed: { type: integer, format: int64 }
+        replies_published: { type: integer, format: int64 }
+        sla_breaches: { type: integer, format: int64 }
+        escalations: { type: integer, format: int64 }
+        notifications_sent: { type: integer, format: int64 }
+        notifications_failed: { type: integer, format: int64 }
+        searches: { type: integer, format: int64 }
+        search_latency_ns: { type: integer, format: int64, description: 'Cumulative search latency in nanoseconds.' }
+    WebhookPayload:
+      type: object
+      description: |
+        Shape parsed by `veritynotify/adapters/veritystream.InboundAdapter`. Other
+        `SupportChannelAdapter` implementations may accept a different signed envelope
+        but must produce the same transport-neutral `SupportInboundMessage`.
+      additionalProperties: false
+      required: [ticket_id, sender_id, body, idempotency_key]
+      properties:
+        ticket_id: { type: string, maxLength: 128 }
+        tenant_id: { type: string, maxLength: 128 }
+        sender_id: { type: string, maxLength: 128 }
+        body: { type: string, minLength: 1, maxLength: 8192 }
+        idempotency_key: { type: string, maxLength: 128, description: 'Required; used for webhook replay suppression.' }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+          maxProperties: 32
+    ChatMessagePayload:
+      type: object
+      required: [body, visibility]
+      properties:
+        ticket_id: { type: string, maxLength: 128 }
+        body: { type: string, maxLength: 8192 }
+        visibility: { type: string, enum: [public, internal] }
+        attachments: { type: array, items: { type: string } }
+    SupportChatMessage:
+      type: object
+      required: [id, room_id, sender_id, type, payload, created_at]
+      properties:
+        id: { type: string }
+        room_id: { type: string }
+        sender_id: { type: string }
+        sender_name: { type: string }
+        type: { type: string, enum: [chat_message] }
+        payload:
+          $ref: '#/components/schemas/ChatMessagePayload'
+        created_at: { type: string, format: date-time }
+    FileMetadata:
+      type: object
+      required: [id, room_id, uploader_id, file_name, content_type, size, sha256, created_at]
+      properties:
+        id: { type: string }
+        room_id: { type: string }
+        uploader_id: { type: string }
+        file_name: { type: string }
+        content_type: { type: string }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        created_at: { type: string, format: date-time }
+        custom_meta: { type: object, additionalProperties: { type: string } }
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - UNAUTHORIZED
+            - INVALID_SIGNATURE
+            - FORBIDDEN
+            - NOT_FOUND
+            - CONFLICT
+            - INVALID_TRANSITION
+            - INVALID_REQUEST
+            - VALIDATION_ERROR
+            - RATE_LIMITED
+            - IDEMPOTENCY_UNAVAILABLE
+            - FILE_SERVER_UNAVAILABLE
+            - SLA_UNAVAILABLE
+            - OUTBOX_UNAVAILABLE
+            - METRICS_UNAVAILABLE
+            - HUB_UNAVAILABLE
+            - INTERNAL_ERROR
+        message:
+          type: string
+          description: |
+            Client-safe, human-readable and actionable text. Stable for each error case;
+            never a stack trace, raw database error, or internal detail. Adapter-supplied
+            text is attached with `WithSupportPublicMessage` and read with
+            `SupportPublicMessage`. Client code should branch on `code`, not `message`.
+    BaseEnvelope:
+      type: object
+      required: [request_id]
+      properties:
+        request_id: { type: string, description: 'Correlation ID; also returned as `X-Request-ID`.' }
+    APIErrorEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          required: [error]
+          properties:
+            error:
+              $ref: '#/components/schemas/APIError'
+    TicketEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/SupportTicket'
+            error:
+              $ref: '#/components/schemas/APIError'
+    TicketListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/SupportTicket'
+            error:
+              $ref: '#/components/schemas/APIError'
+    StatusAckEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [deleted, published] }
+            error:
+              $ref: '#/components/schemas/APIError'
+    MessageListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/SupportChatMessage'
+            error:
+              $ref: '#/components/schemas/APIError'
+    AuditEventListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/SupportAuditEvent'
+            error:
+              $ref: '#/components/schemas/APIError'
+    SLAPolicyEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/SupportSLAPolicy'
+            error:
+              $ref: '#/components/schemas/APIError'
+    SLAPolicyListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/SupportSLAPolicy'
+            error:
+              $ref: '#/components/schemas/APIError'
+    OutboxListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/SupportOutboxMessage'
+            error:
+              $ref: '#/components/schemas/APIError'
+    MetricsEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/BaseEnvelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/SupportMetricsSnapshot'
+            error:
+              $ref: '#/components/schemas/APIError'

@@ -197,3 +197,27 @@ test('VerityStreamClient: uploadFile, deleteFile, and getDownloadUrl forward Bea
 
   client.destroy();
 });
+
+test('VerityStreamClient: sendChat publishes typed support messages', () => {
+  MockWebSocket.instances = [];
+  globalThis.WebSocket = MockWebSocket;
+
+  const client = createVerityStream({
+    url: 'wss://api.verity.test',
+    room: 'ticket:t-1',
+    userId: 'user-1',
+    autoReconnect: false
+  });
+
+  assert.equal(client.sendChat({ ticket_id: 't-1', body: '  Need help  ', visibility: 'public' }), true);
+  const ws = MockWebSocket.instances[0];
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0].type, 'chat_message');
+  assert.equal(ws.sent[0].payload.body, 'Need help');
+  assert.equal(ws.sent[0].payload.ticket_id, 't-1');
+
+  assert.equal(client.sendChat({ body: '   ' }), false);
+  assert.equal(ws.sent.length, 1);
+
+  client.destroy();
+});

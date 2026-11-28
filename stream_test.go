@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1444,12 +1446,13 @@ type mockSQLState struct {
 	mu       sync.RWMutex
 	messages [][]driver.Value
 	files    [][]driver.Value
+	tickets  [][]driver.Value
 	queries  []string
 }
 
 type mockSQLDriver struct{ state *mockSQLState }
 type mockSQLConn struct{ state *mockSQLState }
-type mockSQLResult struct{}
+type mockSQLResult struct{ affected int64 }
 type mockSQLRows struct {
 	cols []string
 	rows [][]driver.Value
@@ -1461,7 +1464,7 @@ func (c *mockSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.
 func (c *mockSQLConn) Close() error                        { return nil }
 func (c *mockSQLConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
 func (mockSQLResult) LastInsertId() (int64, error)         { return 1, nil }
-func (mockSQLResult) RowsAffected() (int64, error)         { return 1, nil }
+func (r mockSQLResult) RowsAffected() (int64, error)       { return r.affected, nil }
 func (r *mockSQLRows) Columns() []string                   { return r.cols }
 func (r *mockSQLRows) Close() error                        { return nil }
 func (r *mockSQLRows) Next(dest []driver.Value) error {
@@ -1506,11 +1509,48 @@ func (c *mockSQLConn) ExecContext(_ context.Context, query string, args []driver
 			}
 		}
 		c.state.files = filtered
+	case strings.HasPrefix(query, "INSERT INTO veritystream_support_tickets"):
+		for _, row := range c.state.tickets {
+			if fmt.Sprint(row[0]) == fmt.Sprint(vals[0]) {
+				return nil, errors.New("UNIQUE constraint failed: veritystream_support_tickets.id")
+			}
+		}
+		c.state.tickets = append(c.state.tickets, vals)
+	case strings.HasPrefix(query, "UPDATE veritystream_support_tickets"):
+		id := fmt.Sprint(vals[len(vals)-2])
+		expectedVersion := vals[len(vals)-1]
+		affected := int64(0)
+		for i, row := range c.state.tickets {
+			if fmt.Sprint(row[0]) == id && fmt.Sprint(row[18]) == fmt.Sprint(expectedVersion) {
+				updated := append([]driver.Value{id}, vals[:len(vals)-2]...)
+				c.state.tickets[i] = updated
+				affected++
+				break
+			}
+		}
+		return mockSQLResult{affected: affected}, nil
+	case strings.HasPrefix(query, "DELETE FROM veritystream_support_tickets"):
+		id := fmt.Sprint(vals[0])
+		filtered := c.state.tickets[:0]
+		removed := int64(0)
+		for _, row := range c.state.tickets {
+			if fmt.Sprint(row[0]) == id {
+				removed++
+				continue
+			}
+			filtered = append(filtered, row)
+		}
+		c.state.tickets = filtered
+		return mockSQLResult{affected: removed}, nil
 	}
 	return mockSQLResult{}, nil
 }
 
 func (c *mockSQLConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.state.mu.Lock()
+	c.state.queries = append(c.state.queries, query)
+	c.state.mu.Unlock()
+
 	c.state.mu.RLock()
 	defer c.state.mu.RUnlock()
 
@@ -1542,7 +1582,141 @@ func (c *mockSQLConn) QueryContext(_ context.Context, query string, args []drive
 			rows: matched,
 		}, nil
 	}
+
+	if strings.Contains(query, "FROM veritystream_support_tickets") {
+		matched := make([][]driver.Value, 0, len(c.state.tickets))
+		for _, row := range c.state.tickets {
+			if mockTicketRowMatches(query, args, row) {
+				matched = append(matched, row)
+			}
+		}
+		sort.SliceStable(matched, func(i, j int) bool {
+			left, right := mockInt64(matched[i][10]), mockInt64(matched[j][10])
+			if left == right {
+				return fmt.Sprint(matched[i][0]) > fmt.Sprint(matched[j][0])
+			}
+			return left > right
+		})
+		if limit, offset, ok := mockTicketPage(query, args); ok {
+			if offset >= len(matched) {
+				matched = nil
+			} else {
+				matched = matched[offset:]
+			}
+			if limit >= 0 && limit < len(matched) {
+				matched = matched[:limit]
+			}
+		}
+		return &mockSQLRows{
+			cols: []string{"id", "room_id", "tenant_id", "subject", "requester_id", "assignee_id", "status", "priority", "custom_meta", "created_at_ns", "updated_at_ns", "closed_at_ns", "sla_policy_id", "first_response_due_at_ns", "resolution_due_at_ns", "first_responded_at_ns", "escalation_level", "breached_at_ns", "version"},
+			rows: matched,
+		}, nil
+	}
 	return &mockSQLRows{}, nil
+}
+
+var mockTicketColumns = map[string]int{
+	"id": 0, "room_id": 1, "tenant_id": 2, "subject": 3, "requester_id": 4, "assignee_id": 5,
+	"status": 6, "priority": 7, "custom_meta": 8, "created_at_ns": 9, "updated_at_ns": 10, "closed_at_ns": 11,
+	"sla_policy_id": 12, "first_response_due_at_ns": 13, "resolution_due_at_ns": 14,
+	"first_responded_at_ns": 15, "escalation_level": 16, "breached_at_ns": 17, "version": 18,
+}
+
+func mockTicketRowMatches(query string, args []driver.NamedValue, row []driver.Value) bool {
+	where := mockTicketWhere(query)
+	if where == "" {
+		return true
+	}
+	argIdx := 0
+	for _, cond := range strings.Split(where, " AND ") {
+		if strings.Contains(cond, "LOWER(id) LIKE") {
+			if argIdx+3 > len(args) {
+				return false
+			}
+			term := strings.ToLower(strings.Trim(fmt.Sprint(args[argIdx].Value), "%"))
+			if !strings.Contains(strings.ToLower(fmt.Sprint(row[0])), term) &&
+				!strings.Contains(strings.ToLower(fmt.Sprint(row[3])), term) &&
+				!strings.Contains(strings.ToLower(fmt.Sprint(row[4])), term) {
+				return false
+			}
+			argIdx += 3
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(cond))
+		if len(fields) != 3 {
+			continue
+		}
+		col, ok := mockTicketColumns[fields[0]]
+		if !ok || argIdx >= len(args) {
+			continue
+		}
+		if !mockCompare(fields[0], row[col], fields[1], args[argIdx].Value) {
+			return false
+		}
+		argIdx++
+	}
+	return true
+}
+
+func mockTicketWhere(query string) string {
+	idx := strings.Index(query, " WHERE ")
+	if idx < 0 {
+		return ""
+	}
+	rest := query[idx+len(" WHERE "):]
+	for _, marker := range []string{" ORDER BY ", " LIMIT ", " OFFSET "} {
+		if end := strings.Index(rest, marker); end >= 0 {
+			rest = rest[:end]
+		}
+	}
+	return rest
+}
+
+func mockTicketPage(query string, args []driver.NamedValue) (limit, offset int, ok bool) {
+	limit, offset, ok = -1, 0, false
+	where := mockTicketWhere(query)
+	consumed := 0
+	if where != "" {
+		consumed = strings.Count(where, "=") + strings.Count(where, ">") + 3*strings.Count(where, "(LOWER(id) LIKE")
+	}
+	if idx := strings.Index(query, " LIMIT "); idx >= 0 && consumed < len(args) {
+		limit = int(mockInt64(args[consumed].Value))
+		consumed++
+		ok = true
+	}
+	if idx := strings.Index(query, " OFFSET "); idx >= 0 && consumed < len(args) {
+		offset = int(mockInt64(args[consumed].Value))
+		ok = true
+	}
+	return limit, offset, ok
+}
+
+func mockCompare(columnName string, rowValue driver.Value, operator string, argValue driver.Value) bool {
+	if strings.HasSuffix(columnName, "_ns") {
+		left, right := mockInt64(rowValue), mockInt64(argValue)
+		if operator == ">" {
+			return left > right
+		}
+		return left == right
+	}
+	left, right := fmt.Sprint(rowValue), fmt.Sprint(argValue)
+	if operator == ">" {
+		return left > right
+	}
+	return left == right
+}
+
+func mockInt64(v driver.Value) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case string:
+		parsed, _ := strconv.ParseInt(n, 10, 64)
+		return parsed
+	}
+	return 0
 }
 
 func TestSQLStore_PostgresMySQLAndSQLiteDialects(t *testing.T) {

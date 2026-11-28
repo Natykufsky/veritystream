@@ -23,6 +23,10 @@ const (
 	MsgTyping MessageType = "typing"
 	// MsgSystem represents internal room/system notices.
 	MsgSystem MessageType = "system"
+	// MsgChatMessage represents a support chat message, optionally scoped to a ticket.
+	MsgChatMessage MessageType = "chat_message"
+	// MsgTicketEvent represents a ticket lifecycle event (created, assigned, status changed).
+	MsgTicketEvent MessageType = "ticket_event"
 )
 
 // Message is the universal real-time payload flowing through VerityStream.
@@ -55,3 +59,86 @@ type TypingPayload struct {
 	UserID   string `json:"user_id"`
 	IsTyping bool   `json:"is_typing"`
 }
+
+// ChatVisibility controls whether a support chat message is customer-visible or agent-only.
+type ChatVisibility string
+
+const (
+	ChatVisibilityPublic   ChatVisibility = "public"
+	ChatVisibilityInternal ChatVisibility = "internal"
+)
+
+// ChatMessagePayload defines support chat messages in ticket and general chat rooms.
+type ChatMessagePayload struct {
+	TicketID    string         `json:"ticket_id,omitempty"`
+	Body        string         `json:"body"`
+	Visibility  ChatVisibility `json:"visibility,omitempty"`
+	Attachments []string       `json:"attachments,omitempty"`
+}
+
+// SupportTicketAction is the lifecycle change carried by a ticket_event message.
+type SupportTicketAction string
+
+// Deprecated: use SupportTicketAction.
+type TicketEventAction = SupportTicketAction
+
+const (
+	// SupportTicketActionCreated marks a new ticket.
+	SupportTicketActionCreated SupportTicketAction = "created"
+	// SupportTicketActionUpdated marks a non-status ticket update.
+	SupportTicketActionUpdated SupportTicketAction = "updated"
+	// SupportTicketActionAssigned marks an assignee change.
+	SupportTicketActionAssigned SupportTicketAction = "assigned"
+	// SupportTicketActionStatusChanged marks a status transition.
+	SupportTicketActionStatusChanged SupportTicketAction = "status_changed"
+	// SupportTicketActionClosed marks a transition into the closed status.
+	SupportTicketActionClosed SupportTicketAction = "closed"
+	// SupportTicketActionReopened marks a transition out of the closed status.
+	SupportTicketActionReopened SupportTicketAction = "reopened"
+	// SupportTicketActionDeleted marks ticket deletion.
+	SupportTicketActionDeleted SupportTicketAction = "deleted"
+	// SupportTicketActionReplied marks a public reply on a ticket.
+	SupportTicketActionReplied SupportTicketAction = "replied"
+	// SupportTicketActionSLABreached marks an SLA target breach.
+	SupportTicketActionSLABreached SupportTicketAction = "sla_breached"
+	// SupportTicketActionEscalated marks an SLA escalation.
+	SupportTicketActionEscalated SupportTicketAction = "escalated"
+)
+
+// Deprecated: use the SupportTicketAction* constants.
+const (
+	TicketActionCreated       = SupportTicketActionCreated
+	TicketActionUpdated       = SupportTicketActionUpdated
+	TicketActionAssigned      = SupportTicketActionAssigned
+	TicketActionStatusChanged = SupportTicketActionStatusChanged
+	TicketActionClosed        = SupportTicketActionClosed
+	TicketActionReopened      = SupportTicketActionReopened
+	TicketActionDeleted       = SupportTicketActionDeleted
+	TicketActionReplied       = SupportTicketActionReplied
+	TicketActionSLABreached   = SupportTicketActionSLABreached
+	TicketActionEscalated     = SupportTicketActionEscalated
+)
+
+func (a SupportTicketAction) valid() bool {
+	switch a {
+	case SupportTicketActionCreated, SupportTicketActionUpdated, SupportTicketActionAssigned,
+		SupportTicketActionStatusChanged, SupportTicketActionClosed, SupportTicketActionReopened,
+		SupportTicketActionDeleted, SupportTicketActionReplied, SupportTicketActionSLABreached,
+		SupportTicketActionEscalated:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportTicketEventPayload defines ticket lifecycle events published to ticket rooms.
+type SupportTicketEventPayload struct {
+	TicketID string              `json:"ticket_id"`
+	Action   SupportTicketAction `json:"action"`
+	From     string              `json:"from,omitempty"`
+	To       string              `json:"to,omitempty"`
+	ActorID  string              `json:"actor_id,omitempty"`
+}
+
+// Deprecated: use SupportTicketEventPayload.
+type TicketEventPayload = SupportTicketEventPayload
