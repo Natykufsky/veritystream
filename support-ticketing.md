@@ -147,7 +147,7 @@ Verify: targeted Go tests with fake clocks, tenant isolation checks, and SQL dia
 
 - [x] React components under `client/src/support/` are exported as `@veritystream/client/support`.
 - [x] `SupportUIConfig` exposes `apiBase`, `wsBase`, `sseBase`, `authTokenProvider`, `tenantId`, `locale`, `theme`, `featureFlags`, `slots`, `onEvent`, `client`, and `protocol`.
-- [ ] `SupportUIHandler(config)` is not implemented. The host bundles and serves the React entry points; no Go asset handler is exported.
+- [x] `SupportUIHandler(config)` is an opt-in Go asset server: it serves a minimal HTML shell plus host-provided built `@veritystream/client/support` bundles from any `fs.FS`, with path validation, extension allow-list, cached immutable assets, and a per-response CSP nonce. It mounts no routes and performs no authentication; hosts supply the built bundle and IAM middleware.
 - [x] Agent console includes queues, detail, public reply vs internal note, assign/status/priority, attachments, SLA badges, and audit timeline.
 - [x] Customer widget includes create ticket, own-ticket list, thread, status, and attachments.
 - [x] Theming uses CSS custom properties only (`--vs-*` defaults with host tokens first), a `vs-` class prefix, and no global reset.
@@ -186,7 +186,7 @@ A Go host can mount `/api/v1/support/*` with IAM-derived identity, create/search
 
 ## 7. Verification and status
 
-Implemented in the current working tree: Phase 10A–G core handler, domain hardening, IAM adapter, veritynotify extraction/adapters (including signed outbound webhook delivery), SLA and notifier workers, opt-in `SupportSearchBackend` full-text search, human-readable error messages with public-message adapters, opt-in React SDK/UI, OpenAPI contract, and host-integration docs.
+Implemented in the current working tree: Phase 10A–G core handler, domain hardening, IAM adapter, veritynotify extraction/adapters (including signed outbound webhook delivery), SLA and notifier workers, opt-in `SupportSearchBackend` full-text search, human-readable error messages with public-message adapters, opt-in React SDK/UI plus opt-in Go `SupportUIHandler` asset server, OpenAPI contract, and host-integration docs.
 
 Known passing checks:
 
@@ -200,7 +200,7 @@ Deferred or host-side follow-ups (not claimed as implemented):
 - Lint rule rejecting generic exports and non-`veritystream_*` table names.
 - Exhaustive negative-case matrix for every REST endpoint.
 - `verity-docs` migration to `veritynotify` (out of scope; no `verity-docs` files changed).
-- Go `SupportUIHandler(config)` asset server; the host bundles and serves `@veritystream/client/support`.
+- Host wiring into `verity-cloud` (routes, IAM mapping, and workers) is still pending; the new UI handler is exported but not mounted by the host.
 
 Operational caveats:
 
